@@ -6,7 +6,7 @@ Wants=vg-ckpro.timer
 Type=oneshot
 User=vg_head_vpnapi
 Group=vg_head_vpnapi
-EnvironmentFile=/etc/vgdept/ckpro.env
+EnvironmentFile=-/etc/vgdept/ckpro.env
 WorkingDirectory=/home/vg_head_vpnapi
 ExecStart=/opt/vg-head-vpnapi/ckpro -s
 

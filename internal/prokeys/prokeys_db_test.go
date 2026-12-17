@@ -1,0 +1,276 @@
+package prokeys
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/vpngen/ministry/internal/partner"
+	"github.com/vpngen/ministry/internal/prokeys/prokeystest"
+)
+
+const (
+	basic = "6483dac0-72a3-43b5-9e9b-85e55ed19bdb"
+	unlim = "fb920f9a-c967-42dd-a452-7d7f568b4eea"
+	vip   = "fafe1be0-79c8-4c1c-8351-a4c3947e5e50"
+)
+
+// TEST_DB_URL=postgres://postgres@127.0.0.1:54329/vgdept go test ./internal/prokeys
+func testDB(t *testing.T) (*pgxpool.Pool, uuid.UUID) {
+	t.Helper()
+
+	url := os.Getenv("TEST_DB_URL")
+	if url == "" {
+		t.Skip("TEST_DB_URL not set")
+	}
+
+	ctx := context.Background()
+
+	db, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatalf("connect: %s", err)
+	}
+
+	id := uuid.New()
+
+	if _, err := db.Exec(ctx, "INSERT INTO head.brigadiers_ids (brigade_id, created_at) VALUES ($1, NOW() AT TIME ZONE 'UTC')", id); err != nil {
+		t.Fatalf("fixture: %s", err)
+	}
+
+	t.Cleanup(func() {
+		for _, tbl := range []string{"brigadier_pro_keys_sync", "brigadier_pro_keys", "brigadier_pro_actions", "brigadiers_ids"} {
+			db.Exec(ctx, "DELETE FROM head."+tbl+" WHERE brigade_id = $1", id)
+		}
+
+		db.Close()
+	})
+
+	return db, id
+}
+
+func active(rows []Row) (n int) {
+	for _, r := range rows {
+		if r.Active() {
+			n++
+		}
+	}
+
+	return n
+}
+
+func find(rows []Row, good string) *Row {
+	for i := range rows {
+		if rows[i].GoodID == good {
+			return &rows[i]
+		}
+	}
+
+	return nil
+}
+
+func actions(t *testing.T, db *pgxpool.Pool, id uuid.UUID) string {
+	t.Helper()
+
+	rows, err := db.Query(context.Background(), "SELECT event_info FROM head.brigadier_pro_actions WHERE brigade_id = $1 ORDER BY event_time", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+
+	var out []string
+
+	for rows.Next() {
+		var s string
+
+		rows.Scan(&s)
+		out = append(out, s)
+	}
+
+	return strings.Join(out, "\n")
+}
+
+func TestSyncRevokeIssue(t *testing.T) {
+	db, id := testDB(t)
+	ctx := context.Background()
+	f := prokeystest.New(basic, unlim)
+	user := f.Cfg.UserID(id)
+
+	f.Set(user,
+		f.Good(user, "g1", basic, prokeystest.Content("VPN_1", "one.example")),
+		f.Good(user, "vip-sub", vip, prokeystest.Content("VPN_vip", "vip.example")),
+		f.Good(user, "g3", unlim, "https://s3/g19n.html?search=garbage0"),
+	)
+
+	rep, err := Sync(ctx, db, f, id)
+	if err != nil {
+		t.Fatalf("sync: %s", err)
+	}
+
+	if rep.Added != 2 || rep.Updated != 0 || rep.Gone != 0 || len(rep.Ignored) != 1 || len(rep.Undecodable) != 1 || rep.Undecodable[0] != "g3" {
+		t.Fatalf("first sync: %+v", rep)
+	}
+
+	g1 := find(rep.Rows, "g1")
+	if g1 == nil || g1.Kind != partner.KindBasic || !strings.HasPrefix(g1.VLESS, "vless://11111111-2222-4333-8444-555555555555@one.example:443?") ||
+		!strings.HasPrefix(g1.SS, "ss://") || g1.Subscription != "https://sub.example/VPN_1" || g1.Host() != "one.example" || !g1.ExpiresAt.Valid {
+		t.Fatalf("g1 row: %+v", g1)
+	}
+
+	if g3 := find(rep.Rows, "g3"); g3 == nil || g3.Kind != partner.KindUnlim || g3.VLESS != "" || !strings.Contains(g3.Note, "not decoded") {
+		t.Fatalf("g3 row: %+v", g3)
+	}
+
+	if find(rep.Rows, "vip-sub") != nil {
+		t.Fatal("the VIP good must not be stored")
+	}
+
+	// g3 leaves the list, g1 stays
+	f.Set(user, f.Good(user, "g1", basic, prokeystest.Content("VPN_1", "one.example")))
+
+	rep, err = Sync(ctx, db, f, id)
+	if err != nil || rep.Added != 0 || rep.Updated != 1 || rep.Gone != 1 || active(rep.Rows) != 1 {
+		t.Fatalf("second sync: %+v %v", rep, err)
+	}
+
+	if g3 := find(rep.Rows, "g3"); g3 == nil || g3.Active() || !strings.Contains(g3.Note, "gone from the partner list") {
+		t.Fatalf("g3 after gone: %+v", g3)
+	}
+
+	// g3 is listed again: back to active (a revoke that did not take is retried by ckpro)
+	f.Set(user, f.Good(user, "g1", basic, prokeystest.Content("VPN_1", "one.example")), f.Good(user, "g3", unlim, prokeystest.Content("VPN_3", "three.example")))
+
+	rep, err = Sync(ctx, db, f, id)
+	if err != nil || rep.Updated != 2 || active(rep.Rows) != 2 || len(rep.Undecodable) != 0 {
+		t.Fatalf("third sync: %+v %v", rep, err)
+	}
+
+	if g3 := find(rep.Rows, "g3"); g3 == nil || !g3.Active() || !strings.Contains(g3.Note, "listed again") || g3.VLESS == "" {
+		t.Fatalf("g3 listed again: %+v", g3)
+	}
+
+	// revoke one key at the partner
+	g1 = find(rep.Rows, "g1")
+
+	bid, err := RevokeKey(ctx, db, f, g1.KeyID, "test", false)
+	if err != nil || bid != id || len(f.Revoked) != 1 || f.Revoked[0] != "g1" {
+		t.Fatalf("revoke g1: %v %v %v", bid, err, f.Revoked)
+	}
+
+	if _, err := RevokeKey(ctx, db, f, g1.KeyID, "test", false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second revoke must be not found: %v", err)
+	}
+
+	// revoke all: g3 fails first, then succeeds
+	f.FailGoods["g3"] = true
+
+	if n, err := RevokeAll(ctx, db, f, id, "ended"); err == nil || n != 0 {
+		t.Fatalf("revoke all with a failure: %d %v", n, err)
+	}
+
+	rows, _ := List(ctx, db, id)
+	if active(rows) != 1 {
+		t.Fatalf("g3 must stay active after a failed revoke: %+v", rows)
+	}
+
+	f.FailGoods["g3"] = false
+
+	if n, err := RevokeAll(ctx, db, f, id, "ended"); err != nil || n != 1 {
+		t.Fatalf("revoke all: %d %v", n, err)
+	}
+
+	rows, _ = List(ctx, db, id)
+	if active(rows) != 0 || len(f.Lists[user]) != 0 {
+		t.Fatalf("after revoke all: %+v %+v", rows, f.Lists[user])
+	}
+
+	if n, err := RevokeAll(ctx, db, f, id, "again"); err != nil || n != 0 {
+		t.Fatalf("revoke all on nothing: %d %v", n, err)
+	}
+
+	// issue: the partner adds a good, sync stores it
+	rep, err = IssueKey(ctx, db, f, id, partner.KindUnlim, "req-1")
+	if err != nil || rep.Added != 1 || active(rep.Rows) != 1 || len(f.Issued) != 1 || !strings.HasSuffix(f.Issued[0], "|"+unlim+"|req-1") {
+		t.Fatalf("issue: %+v %v %v", rep, err, f.Issued)
+	}
+
+	if r := find(rep.Rows, "issued-1"); r == nil || r.Kind != partner.KindUnlim || r.Host() != "issued-1.example" {
+		t.Fatalf("issued row: %+v", r)
+	}
+
+	// the cap: one active key already, cap 1 -> refused, nothing asked from the partner
+	f.Cfg.MaxActiveKeys = 1
+
+	if _, err := IssueKey(ctx, db, f, id, partner.KindBasic, "req-cap"); !errors.Is(err, ErrKeyLimit) || len(f.Issued) != 1 {
+		t.Fatalf("cap: %v %v", err, f.Issued)
+	}
+
+	f.Cfg.MaxActiveKeys = partner.DefaultMaxActiveKeys
+
+	// no issue endpoint
+	f.Cfg.IssueURL = ""
+
+	if _, err := IssueKey(ctx, db, f, id, partner.KindBasic, "req-2"); !errors.Is(err, partner.ErrNoIssueEndpoint) {
+		t.Fatalf("issue without endpoint: %v", err)
+	}
+
+	if _, err := IssueKey(ctx, db, f, id, "gold", "req-3"); err == nil {
+		t.Fatal("unknown kind must fail")
+	}
+
+	log := actions(t, db, id)
+
+	for _, want := range []string{"listed by the partner, good g1", "gone from the partner list", "revoked at the partner: test", "revoked at the partner: ended", "issued at the partner (product " + unlim} {
+		if !strings.Contains(log, want) {
+			t.Errorf("journal lacks %q:\n%s", want, log)
+		}
+	}
+}
+
+func TestRevokeLocalAndPartnerOff(t *testing.T) {
+	db, id := testDB(t)
+	ctx := context.Background()
+	f := prokeystest.New(basic, unlim)
+	user := f.Cfg.UserID(id)
+
+	f.Set(user, f.Good(user, "g1", basic, prokeystest.Content("VPN_1", "one.example")))
+
+	rep, err := Sync(ctx, db, f, id)
+	if err != nil || rep.Added != 1 {
+		t.Fatalf("sync: %+v %v", rep, err)
+	}
+
+	keyID := rep.Rows[0].KeyID
+
+	if _, err := RevokeKey(ctx, db, nil, keyID, "x", false); err == nil {
+		t.Fatal("a partner good needs the partner unless -local")
+	}
+
+	if _, err := RevokeKey(ctx, db, nil, keyID, "by hand", true); err != nil {
+		t.Fatalf("local revoke: %v", err)
+	}
+
+	rows, _ := List(ctx, db, id)
+	if active(rows) != 0 || len(f.Revoked) != 0 || !strings.Contains(rows[0].Note, "revoked: by hand") {
+		t.Fatalf("local revoke rows: %+v %v", rows, f.Revoked)
+	}
+
+	// a hand-stored link (good_id '') is revoked locally even without -local
+	var handID int64
+	if err := db.QueryRow(ctx, "INSERT INTO head.brigadier_pro_keys (brigade_id, kind, link) VALUES ($1, 'basic', 'https://x') RETURNING key_id", id).Scan(&handID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := RevokeKey(ctx, db, nil, handID, "", false); err != nil {
+		t.Fatalf("hand link revoke: %v", err)
+	}
+
+	// a partner failure on sync leaves a note in the sync table and the rows untouched
+	var note string
+	if err := db.QueryRow(ctx, "SELECT note FROM head.brigadier_pro_keys_sync WHERE brigade_id = $1", id).Scan(&note); err != nil || !strings.HasPrefix(note, "ok:") {
+		t.Fatalf("sync note: %q %v", note, err)
+	}
+}

@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync PRO brigades
+Requires=vg-ckpro.service
+
+[Timer]
+Unit=vg-ckpro.service
+OnCalendar=*-*-* *:*:00
+
+[Install]
+WantedBy=timers.target

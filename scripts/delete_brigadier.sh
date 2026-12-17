@@ -95,6 +95,35 @@ EOF
                 return 1
         fi
 
+        # A PRO brigade (trial or paid) is never auto-deleted either: its
+        # keydesk refuses destroy while PRO is on, and the free-brigade
+        # lifecycle (ckfree) skips it. Expired or cancelled PRO rows do not
+        # protect: the brigade is a regular one again.
+        result=$(psql -d "${DBNAME}" -q -t -A \
+                --set ON_ERROR_STOP=yes \
+                --set brigade_id="${brigade_id}" <<EOF
+        SELECT
+                bp.brigade_id
+        FROM
+                head.brigadier_pro bp
+        WHERE
+                bp.brigade_id = :'brigade_id'
+                AND bp.state IN ('trial', 'paid')
+        ;
+EOF
+        )
+
+        rc=$?
+        if [ $rc -ne 0 ]; then
+                echo "[-][is deleteable] Something wrong with db: $rc"
+                return 1
+        fi
+
+        if [ -n "${result}" ]; then
+                echo "[-]         Brigade ${brigade_id} is PRO"
+                return 1
+        fi
+
         if [ -n "${PROTECTED_LABELS}" ]; then
                 result=$(psql -d "${DBNAME}" -q -t -A \
                         --set ON_ERROR_STOP=yes \

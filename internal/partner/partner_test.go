@@ -1,0 +1,217 @@
+package partner
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+func writeTestKey(t *testing.T) string {
+	t.Helper()
+
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	der, err := x509.MarshalECPrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fn := filepath.Join(t.TempDir(), "keydesk-jwt.key")
+	if err := os.WriteFile(fn, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return fn
+}
+
+// claims of the bearer, unverified: the test checks what we send, not the signature.
+func bearerClaims(t *testing.T, r *http.Request) map[string]any {
+	t.Helper()
+
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	parts := strings.Split(tok, ".")
+
+	if len(parts) != 3 {
+		t.Fatalf("no bearer token: %q", r.Header.Get("Authorization"))
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var m map[string]any
+	if err := json.Unmarshal(payload, &m); err != nil {
+		t.Fatal(err)
+	}
+
+	return m
+}
+
+func TestClient(t *testing.T) {
+	obfs := uuid.MustParse("d8fc0859-c1a4-4d29-94e1-4fdea70ff8b8")
+	brigade := uuid.MustParse("4b4e21c4-1111-4222-8333-444455556666")
+
+	cfg := Config{ProductBasic: []string{"6483dac0-72a3-43b5-9e9b-85e55ed19bdb"}, ProductUnlim: []string{"fb920f9a-c967-42dd-a452-7d7f568b4eea"}}
+	cfg.ObfsUUID = MaskObfs(obfs)
+	cfg.KeyFile = writeTestKey(t)
+	cfg.Issuer = defaultIssuer
+	cfg.Endpoint = "vip.example"
+
+	user := cfg.UserID(brigade)
+	if cfg.UserID(user) != brigade {
+		t.Fatal("UserID must be its own inverse")
+	}
+
+	if user == brigade {
+		t.Fatal("UserID must obfuscate")
+	}
+
+	var revoked []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method %s", r.Method)
+		}
+
+		claims := bearerClaims(t, r)
+
+		switch r.URL.Path {
+		case "/":
+			if claims["iss"] != "keydesk" || claims["sub"] != user.String() || claims["vip"] != true {
+				t.Errorf("goods token claims: %v", claims)
+			}
+
+			json.NewEncoder(w).Encode(map[string]any{"result": "success", "data": []map[string]any{
+				{"user_id": user.String(), "good_id": "g1", "good_content": "https://s3/g19n.html?search=2abc",
+					"good_expiry_datetime": "2027-01-06T23:40:11Z", "product_id": "6483dac0-72a3-43b5-9e9b-85e55ed19bdb", "product_provider": "Debit"},
+				{"user_id": uuid.New().String(), "good_id": "other", "good_content": "x"},
+			}})
+		case "/partner_api/revoke":
+			if claims["iss"] != "ministry" || claims["sub"] != ministrySubject {
+				t.Errorf("revoke token claims: %v", claims)
+			}
+
+			body, _ := io.ReadAll(r.Body)
+
+			var m map[string]string
+			json.Unmarshal(body, &m)
+
+			switch m["good_id"] {
+			case "g1":
+				revoked = append(revoked, m["good_id"])
+				w.Write([]byte(`{"result":"success"}`))
+			case "g1-again":
+				w.Write([]byte(`{"result":"error","message":"good already revoked"}`))
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write([]byte(`{"result":"error","message":"no such good"}`))
+			}
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	cfg.KeyListURL = srv.URL + "/"
+	cfg.RevokeURL = srv.URL + "/partner_api/revoke"
+
+	c, err := New(cfg, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+
+	goods, _, err := c.Goods(ctx, user)
+	if err != nil {
+		t.Fatalf("goods: %s", err)
+	}
+
+	if len(goods) != 1 || goods[0].GoodID != "g1" || goods[0].Expiry.Year() != 2027 || goods[0].Provider != "Debit" {
+		t.Fatalf("goods: %+v", goods)
+	}
+
+	if kind, ok := cfg.KindOf(goods[0].ProductID); !ok || kind != KindBasic {
+		t.Fatalf("kind: %s %v", kind, ok)
+	}
+
+	if _, ok := cfg.KindOf("fafe1be0-79c8-4c1c-8351-a4c3947e5e50"); ok {
+		t.Fatal("VIP product must not be a PRO kind")
+	}
+
+	if _, err := c.Revoke(ctx, "g1"); err != nil || len(revoked) != 1 {
+		t.Fatalf("revoke: %v %v", err, revoked)
+	}
+
+	if _, err := c.Revoke(ctx, "g1-again"); err != nil {
+		t.Fatalf("already revoked must pass: %v", err)
+	}
+
+	if _, err := c.Revoke(ctx, "nope"); err == nil {
+		t.Fatal("HTTP 400 must fail")
+	}
+
+	if _, err := c.Issue(ctx, user, "p", ""); err != ErrNoIssueEndpoint {
+		t.Fatalf("issue without endpoint: %v", err)
+	}
+
+	if p, err := cfg.ProductFor(KindUnlim); err != nil || p != "fb920f9a-c967-42dd-a452-7d7f568b4eea" {
+		t.Fatalf("product for unlim: %s %v", p, err)
+	}
+}
+
+func TestConfigFromEnvDisabled(t *testing.T) {
+	t.Setenv("PRO_PRODUCT_BASIC", "")
+	t.Setenv("PRO_PRODUCT_UNLIM", "")
+	t.Setenv("VIP_ENDPOINT", "")
+
+	cfg, err := ConfigFromEnv()
+	if err != nil || cfg.Enabled() || cfg.KeyListURL != "https://"+defaultEndpoint {
+		t.Fatalf("disabled config: %+v %v", cfg, err)
+	}
+
+	t.Setenv("PRO_PRODUCT_BASIC", " A, b ")
+	t.Setenv("OBFS_UUID", "not-a-uuid")
+
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("bad OBFS_UUID must fail once products are set")
+	}
+
+	t.Setenv("OBFS_UUID", uuid.New().String())
+	t.Setenv("PRO_JWT_KEY", writeTestKey(t))
+
+	cfg, err = ConfigFromEnv()
+	if err != nil || !cfg.Enabled() || len(cfg.ProductBasic) != 2 || cfg.ProductBasic[0] != "a" || cfg.MaxActiveKeys != DefaultMaxActiveKeys {
+		t.Fatalf("enabled config: %+v %v", cfg, err)
+	}
+
+	t.Setenv("PRO_MAX_ACTIVE_KEYS", "0")
+
+	if _, err := ConfigFromEnv(); err == nil {
+		t.Fatal("PRO_MAX_ACTIVE_KEYS 0 must fail")
+	}
+
+	t.Setenv("PRO_MAX_ACTIVE_KEYS", "200")
+
+	if cfg, err := ConfigFromEnv(); err != nil || cfg.MaxActiveKeys != 200 {
+		t.Fatalf("PRO_MAX_ACTIVE_KEYS: %+v %v", cfg, err)
+	}
+}

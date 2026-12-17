@@ -33,10 +33,11 @@ var (
 
 // PushAnswer is the response returned for each pending notification.
 type PushAnswer struct {
-	TelegramID int64     `json:"telegram_id"`
-	RequestID  uuid.UUID `json:"request_id"`
-	EventType  string    `json:"event_type"`
-	Lang       string    `json:"lang"`
+	TelegramID int64             `json:"telegram_id"`
+	RequestID  uuid.UUID         `json:"request_id"`
+	EventType  string            `json:"event_type"`
+	Lang       string            `json:"lang"`
+	Vars       map[string]string `json:"vars,omitempty"` // push_messages.vars: {{name}} in the stage text and buttons
 }
 
 func main() {
@@ -103,24 +104,59 @@ func main() {
 // sqlGetNotification fetches the oldest unsent notification for brigades
 // belonging to the given partner. Updating last_try prevents double-delivery
 // when multiple bot instances poll concurrently.
+//
+// Free-lifecycle and campaign events go to the chat in free_telegram_ids, as
+// before. PRO events (pro.*) go to the chat in pro_telegram_ids, written by
+// protrial; a PRO brigade switched on by hand (proctl proon) has no row there,
+// so the VIP and free chats are the fallback. vip.* events stay with readpushvip.
 const sqlGetNotification = `
-SELECT
-	pm.brigade_id,
-	ft.telegram_id,
-	ft.lang,
-	pm.event_type
-FROM
-	head.push_messages pm
-JOIN
-	head.free_telegram_ids ft ON pm.brigade_id = ft.brigade_id
-JOIN
-	head.brigadier_partners bp ON bp.brigade_id = pm.brigade_id
-WHERE
-	bp.partner_id = $1
-	AND pm.sent_at IS NULL
-	AND pm.last_try < NOW() AT TIME ZONE 'UTC' - INTERVAL '2 MINUTES'
+SELECT brigade_id, telegram_id, lang, event_type, vars
+FROM (
+	SELECT
+		pm.brigade_id,
+		ft.telegram_id,
+		ft.lang,
+		pm.event_type,
+		pm.last_try,
+		COALESCE(pm.vars, '{}'::jsonb) AS vars
+	FROM
+		head.push_messages pm
+	JOIN
+		head.free_telegram_ids ft ON pm.brigade_id = ft.brigade_id
+	JOIN
+		head.brigadier_partners bp ON bp.brigade_id = pm.brigade_id
+	WHERE
+		bp.partner_id = $1
+		AND pm.sent_at IS NULL
+		AND pm.event_type NOT LIKE 'pro.%'
+		AND pm.last_try < NOW() AT TIME ZONE 'UTC' - INTERVAL '2 MINUTES'
+	UNION ALL
+	SELECT
+		pm.brigade_id,
+		COALESCE(pt.telegram_id, vt.telegram_id, ft.telegram_id),
+		COALESCE(pt.lang, vt.lang, ft.lang, 'ru'),
+		pm.event_type,
+		pm.last_try,
+		COALESCE(pm.vars, '{}'::jsonb) AS vars
+	FROM
+		head.push_messages pm
+	JOIN
+		head.brigadier_partners bp ON bp.brigade_id = pm.brigade_id
+	LEFT JOIN
+		head.pro_telegram_ids pt ON pt.brigade_id = pm.brigade_id
+	LEFT JOIN
+		head.vip_telegram_ids vt ON vt.brigade_id = pm.brigade_id
+	LEFT JOIN
+		head.free_telegram_ids ft ON ft.brigade_id = pm.brigade_id
+	WHERE
+		bp.partner_id = $1
+		AND pm.sent_at IS NULL
+		AND pm.event_type LIKE 'pro.%'
+		AND COALESCE(pt.telegram_id, vt.telegram_id, ft.telegram_id) IS NOT NULL
+		AND pm.last_try < NOW() AT TIME ZONE 'UTC' - INTERVAL '2 MINUTES'
+) q
 ORDER BY
-	pm.last_try ASC
+	last_try ASC
 LIMIT 1
 `
 
@@ -143,13 +179,14 @@ func getNotification(ctx context.Context, db *pgxpool.Pool, partnerID, obfsUUID 
 	defer tx.Rollback(ctx)
 
 	var (
-		brigadeID  uuid.UUID
-		tgID       int64
-		lang       string
-		eventType  string
+		brigadeID uuid.UUID
+		tgID      int64
+		lang      string
+		eventType string
+		rawVars   map[string]any
 	)
 
-	if err := tx.QueryRow(ctx, sqlGetNotification, partnerID).Scan(&brigadeID, &tgID, &lang, &eventType); err != nil {
+	if err := tx.QueryRow(ctx, sqlGetNotification, partnerID).Scan(&brigadeID, &tgID, &lang, &eventType, &rawVars); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
@@ -170,12 +207,24 @@ func getNotification(ctx context.Context, db *pgxpool.Pool, partnerID, obfsUUID 
 		requestID[i] = brigadeID[i] ^ obfsUUID[i]
 	}
 
-	return &PushAnswer{
+	answ := &PushAnswer{
 		TelegramID: tgID,
 		RequestID:  requestID,
 		EventType:  eventType,
 		Lang:       lang,
-	}, nil
+	}
+
+	for k, v := range rawVars {
+		if s, ok := v.(string); ok {
+			if answ.Vars == nil {
+				answ.Vars = make(map[string]string, len(rawVars))
+			}
+
+			answ.Vars[k] = s
+		}
+	}
+
+	return answ, nil
 }
 
 const sqlMarkSent = `

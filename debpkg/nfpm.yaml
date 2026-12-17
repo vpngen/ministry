@@ -110,6 +110,24 @@ contents:
     mode: 0005
     owner: root
     group: root
+- src: bin/protrial
+  dst: /opt/vg-head-vpnapi/protrial
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+- src: bin/ckpro
+  dst: /opt/vg-head-vpnapi/ckpro
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+- src: bin/proctl
+  dst: /opt/vg-head-vpnapi/proctl
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
 - src: bin/synclabels
   dst: /opt/vg-head-vpnapi/synclabels
   file_info:
@@ -294,6 +312,18 @@ contents:
     group: root
 - src: ministry/systemd/vg-ckvip-push.service
   dst: /etc/systemd/system/vg-ckvip-push.service
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: ministry/systemd/vg-ckpro.timer
+  dst: /etc/systemd/system/vg-ckpro.timer
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: ministry/systemd/vg-ckpro.service
+  dst: /etc/systemd/system/vg-ckpro.service
   file_info:
     mode: 0644
     owner: root

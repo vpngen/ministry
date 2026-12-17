@@ -21,6 +21,8 @@ const (
 // Inserts only when:
 //   - the brigade has a registered telegram ID in free_telegram_ids
 //   - the brigade has no active VIP subscription
+//   - the brigade is not PRO (brigadier_pro.state trial or paid); an expired or
+//     cancelled PRO brigade is a regular one again and gets the pushes
 //   - the brigade was not created with a protected start label ($3, see
 //     PROTECTED_LABELS) - those cohorts are exempt from the whole
 //     free-brigade lifecycle (an empty $3 matches nothing, disabling the
@@ -33,8 +35,11 @@ SELECT ft.brigade_id, $2
 FROM head.free_telegram_ids ft
 LEFT JOIN head.brigadier_vip bv ON ft.brigade_id = bv.brigade_id
 	AND bv.vip_expire > (NOW() AT TIME ZONE 'UTC')
+LEFT JOIN head.brigadier_pro bpro ON ft.brigade_id = bpro.brigade_id
+	AND bpro.state IN ('trial', 'paid')
 WHERE ft.brigade_id = ANY($1)
   AND bv.brigade_id IS NULL
+  AND bpro.brigade_id IS NULL
   AND NOT EXISTS (
 	SELECT 1 FROM head.start_labels sl
 	WHERE sl.brigade_id = ft.brigade_id AND sl.label = ANY($3)

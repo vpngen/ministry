@@ -81,6 +81,8 @@ cleanInstall() {
         systemctl start vg-ckvip.timer ||:
         systemctl enable vg-ckvip-push.timer ||:
         systemctl start vg-ckvip-push.timer ||:
+        systemctl enable vg-ckpro.timer ||:
+        systemctl start vg-ckpro.timer ||:
 }
 
 upgrade() {
@@ -96,6 +98,8 @@ upgrade() {
         systemctl start vg-ckvip.timer ||:
         systemctl enable vg-ckvip-push.timer ||:
         systemctl start vg-ckvip-push.timer ||:
+        systemctl enable vg-ckpro.timer ||:
+        systemctl start vg-ckpro.timer ||:
 }
 
 # Step 2, check if this is a clean install or an upgrade

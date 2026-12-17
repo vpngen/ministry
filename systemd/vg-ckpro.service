@@ -1,0 +1,14 @@
+[Unit]
+Description=Sync PRO brigades (trial end, grace, node switch)
+Wants=vg-ckpro.timer
+
+[Service]
+Type=oneshot
+User=vg_head_vpnapi
+Group=vg_head_vpnapi
+EnvironmentFile=/etc/vgdept/ckpro.env
+WorkingDirectory=/home/vg_head_vpnapi
+ExecStart=/opt/vg-head-vpnapi/ckpro -s
+
+[Install]
+WantedBy=multi-user.target

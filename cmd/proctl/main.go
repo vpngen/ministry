@@ -5,10 +5,10 @@
 //	proctl proon  -id <uuid|base32> [-until <YYYY-MM-DD|RFC3339>] [-reason <text>]   manual paid PRO
 //	proctl prooff -id <uuid|base32> -reason <text>                                   manual downgrade
 //	proctl prokey -id <uuid|base32> -sync                                            pull the brigade's PRO goods from the partner into the keys table
-//	proctl prokey -id <uuid|base32> -issue [-kind basic|unlim]                        ask the partner for a key (needs PRO_ISSUE_URL), then -sync
+//	proctl prokey -id <uuid|base32> -issue [-kind basic|unlim] [-tg <telegram id>]    create a key: billing admin API (PRO_ADMIN_TOKEN, needs -tg) or PRO_ISSUE_URL, then -sync
 //	proctl prokey -id <uuid|base32> -list                                            list the keys
 //	proctl prokey -revoke <key_id> [-reason <text>] [-local]                         revoke one key at the partner (-local: mark only)
-//	proctl prokey -probe (-id <uuid|base32> | -user <partner user id>)               print the partner's goods, decoded; no database
+//	proctl prokey -probe (-id <uuid|base32> | -user <partner user id>) [-tg <id>]    print the partner's goods, decoded; -tg checks the Telegram id's billing user; no database
 //	proctl prokey -id <uuid|base32> -link <url> [-kind basic|unlim] [-note <text>]   store a link by hand (no partner)
 //	proctl prostate -id <uuid|base32>                                                show state, keys, claims, card
 //	proctl card -import <csv> [-batch <label>]                                       load Generator Card links (CARDS.md)
@@ -101,10 +101,10 @@ func usage() {
   proctl proon    -id <uuid|base32> [-until <YYYY-MM-DD|RFC3339>] [-reason <text>]
   proctl prooff   -id <uuid|base32> -reason <text>
   proctl prokey   -id <uuid|base32> -sync
-  proctl prokey   -id <uuid|base32> -issue [-kind basic|unlim]
+  proctl prokey   -id <uuid|base32> -issue [-kind basic|unlim] [-tg <telegram id>]
   proctl prokey   -id <uuid|base32> -list
   proctl prokey   -revoke <key_id> [-reason <text>] [-local]
-  proctl prokey   -probe (-id <uuid|base32> | -user <partner user id>)
+  proctl prokey   -probe (-id <uuid|base32> | -user <partner user id>) [-tg <telegram id>]
   proctl prokey   -id <uuid|base32> -link <url> [-kind basic|unlim] [-note <text>]
   proctl prostate -id <uuid|base32>
   proctl card     -import <csv> [-batch <label>]
@@ -351,6 +351,7 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 	local := fs.Bool("local", false, "with -revoke: mark the row only, do not call the partner")
 	reason := fs.String("reason", "", "note for a revoke")
 	request := fs.String("request", "", "with -issue: idempotency id sent to the partner (default: a new uuid)")
+	tg := fs.String("tg", "", "raw Telegram id of the brigadier: required by -issue with the billing admin API, optional with -probe (binding check); used for the calls only")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("prokey: %w", errUsage)
@@ -362,7 +363,7 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 
 	switch {
 	case *probe:
-		return probeKeys(ctx, *idArg, *userArg)
+		return probeKeys(ctx, *idArg, *userArg, *tg)
 
 	case *revoke > 0:
 		var p prokeys.Partner
@@ -428,6 +429,21 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 			reqID = uuid.New().String()
 		}
 
+		if client.Config().IssueStyle() == partner.IssueStyleAdmin {
+			if *tg == "" {
+				return fmt.Errorf("prokey -issue needs -tg <telegram id> with the billing admin API: %w", errUsage)
+			}
+
+			out, err := prokeys.IssueKeyFor(ctx, db, client, id, *kind, reqID, *tg)
+			if err != nil {
+				return err
+			}
+
+			printIssued(name, id, *kind, out)
+
+			return nil
+		}
+
 		rep, err := prokeys.IssueKey(ctx, db, client, id, *kind, reqID)
 		if err != nil {
 			if errors.Is(err, partner.ErrNoIssueEndpoint) {
@@ -487,8 +503,30 @@ func partnerClient() (*partner.Client, error) {
 	return partner.New(cfg, nil)
 }
 
-// probeKeys prints the partner's goods of one user with the decoded links.
-func probeKeys(ctx context.Context, idArg, userArg string) error {
+// printIssued reports a key created through the billing admin API.
+func printIssued(name string, id uuid.UUID, kind string, out *prokeys.Issued) {
+	fmt.Printf("%s (%s): %s key created via the billing admin on user db %d\n", name, id, kind, out.UserDB)
+
+	switch {
+	case out.Key != nil:
+		fmt.Printf("  key %s (content version %d, domain %s)\n", out.Key.Name, out.Key.Version, out.Key.Domain)
+	default:
+		fmt.Printf("  content not decoded: %s\n", out.DecodeErr)
+	}
+
+	switch {
+	case out.SyncErr != "":
+		fmt.Printf("  not stored yet: the sync after the creation failed (%s); the next ckpro sync stores it\n", out.SyncErr)
+	case out.Stored:
+		fmt.Printf("  stored: the goods list already carries it (%d rows now)\n", len(out.Report.Rows))
+	default:
+		fmt.Printf("  not in the goods list yet; the next ckpro sync (or proctl prokey -sync) stores it\n")
+	}
+}
+
+// probeKeys prints the partner's goods of one user with the decoded links and,
+// with -tg, whether that Telegram id's billing user is this very user.
+func probeKeys(ctx context.Context, idArg, userArg, tgArg string) error {
 	client, err := partnerClient()
 	if err != nil {
 		return err
@@ -513,6 +551,22 @@ func probeKeys(ctx context.Context, idArg, userArg string) error {
 		userID = cfg.UserID(id)
 	default:
 		return fmt.Errorf("probe needs -id or -user: %w", errUsage)
+	}
+
+	if tgArg != "" {
+		u, err := client.LookupUser(ctx, tgArg)
+
+		switch {
+		case errors.Is(err, partner.ErrNoBillingUser):
+			fmt.Println("billing user for the Telegram id: none (reserve the brigade first)")
+		case err != nil:
+			return err
+		case u.UserID == userID:
+			fmt.Printf("billing user for the Telegram id: %s (db %d, since %s) = this user, binding ok\n", u.UserID, u.DBID, u.Created)
+		default:
+			fmt.Printf("billing user for the Telegram id: %s (db %d, since %s) is NOT %s: a key created by Telegram id would land there\n",
+				u.UserID, u.DBID, u.Created, userID)
+		}
 	}
 
 	goods, raw, err := client.Goods(ctx, userID)

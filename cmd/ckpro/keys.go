@@ -144,8 +144,11 @@ func revokeEndedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, m
 }
 
 // issueIncludedKeys gives every new PRO brigade its included Basic keys once.
+// Only with a partner_api issue keyed by user_id (PRO_ISSUE_URL): the billing
+// admin API is keyed by Telegram id, which ckpro does not have, so in that
+// style the included set is issued by the bot path at the claim (prokey verb).
 func issueIncludedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, included, maxCalls int, silent bool) error {
-	if p.Config().IssueURL == "" || included <= 0 {
+	if p.Config().IssueStyle() != partner.IssueStyleAPI || included <= 0 {
 		return nil
 	}
 

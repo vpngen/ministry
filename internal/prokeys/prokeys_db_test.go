@@ -274,3 +274,70 @@ func TestRevokeLocalAndPartnerOff(t *testing.T) {
 		t.Fatalf("sync note: %q %v", note, err)
 	}
 }
+
+// TestIssueKeyFor: the billing-admin style, keyed by Telegram id, with the
+// request journal, the binding guard and the immediate store through the sync.
+func TestIssueKeyFor(t *testing.T) {
+	db, id := testDB(t)
+	ctx := context.Background()
+	f := prokeystest.New(basic, unlim).AdminStyle()
+	user := f.Cfg.UserID(id)
+
+	// a Telegram id whose billing user is some other brigade's, and the right one
+	other := uuid.New()
+	f.Users["111"] = partner.AdminUser{DBID: 23450, UserID: other, TelegramID: "111", Created: "2026-04-15 04:42:48"}
+	f.Users["222"] = partner.AdminUser{DBID: 23451, UserID: user, TelegramID: "222"}
+
+	// unknown Telegram id: nothing created
+	if _, err := IssueKeyFor(ctx, db, f, id, partner.KindBasic, "r-0", "999"); !errors.Is(err, partner.ErrNoBillingUser) || len(f.Issued) != 0 {
+		t.Fatalf("no billing user: %v %v", err, f.Issued)
+	}
+
+	// another brigade's billing user: refused, nothing created
+	if _, err := IssueKeyFor(ctx, db, f, id, partner.KindBasic, "r-1", "111"); !errors.Is(err, partner.ErrBillingUserMismatch) || len(f.Issued) != 0 {
+		t.Fatalf("mismatch: %v %v", err, f.Issued)
+	}
+
+	// the brigade's own billing user: created, decoded, stored by the sync
+	out, err := IssueKeyFor(ctx, db, f, id, partner.KindBasic, "r-2", "222")
+	if err != nil || out.Key == nil || out.Key.Name != "VPN_issued-1" || out.UserDB != 23451 || !out.Stored || out.Report == nil || out.Report.Added != 1 {
+		t.Fatalf("issue for: %+v %v", out, err)
+	}
+
+	if len(f.Issued) != 1 || f.Issued[0] != "222|"+basic {
+		t.Fatalf("partner calls: %v", f.Issued)
+	}
+
+	rows, _ := List(ctx, db, id)
+	if active(rows) != 1 || rows[0].Kind != partner.KindBasic || rows[0].GoodID != "issued-1" {
+		t.Fatalf("rows: %+v", rows)
+	}
+
+	// the same request id again: refused before any partner call
+	if _, err := IssueKeyFor(ctx, db, f, id, partner.KindBasic, "r-2", "222"); !errors.Is(err, ErrDuplicateRequest) || len(f.Issued) != 1 {
+		t.Fatalf("duplicate request: %v %v", err, f.Issued)
+	}
+
+	// the cap counts the key just made
+	f.Cfg.MaxActiveKeys = 1
+
+	if _, err := IssueKeyFor(ctx, db, f, id, partner.KindUnlim, "r-3", "222"); !errors.Is(err, ErrKeyLimit) || len(f.Issued) != 1 {
+		t.Fatalf("cap: %v %v", err, f.Issued)
+	}
+
+	f.Cfg.MaxActiveKeys = partner.DefaultMaxActiveKeys
+
+	// api style has no IssueFor
+	f.Cfg.AdminToken = ""
+	f.Cfg.IssueURL = "https://fake/issue"
+
+	if _, err := IssueKeyFor(ctx, db, f, id, partner.KindBasic, "r-4", "222"); !errors.Is(err, partner.ErrNoAdminAPI) {
+		t.Fatalf("api style: %v", err)
+	}
+
+	log := actions(t, db, id)
+
+	if !strings.Contains(log, "created via the billing admin on user db 23451 (product "+basic+", request r-2)") || strings.Contains(log, "222") && strings.Contains(log, "telegram") {
+		t.Errorf("journal: %s", log)
+	}
+}

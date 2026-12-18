@@ -30,6 +30,8 @@ type Partner interface {
 	Goods(ctx context.Context, userID uuid.UUID) ([]partner.Good, []byte, error)
 	Revoke(ctx context.Context, goodID string) ([]byte, error)
 	Issue(ctx context.Context, userID uuid.UUID, productID, requestID string) ([]byte, error)
+	LookupUser(ctx context.Context, telegramID string) (*partner.AdminUser, error)
+	IssueFor(ctx context.Context, telegramID, productID string) (*partner.IssuedGood, []byte, error)
 }
 
 // Row is one stored key.
@@ -142,11 +144,19 @@ WHERE key_id = $1 AND revoked_at IS NULL
 INSERT INTO head.brigadier_pro_actions (brigade_id, event_time, event_name, event_info)
 VALUES ($1, clock_timestamp() AT TIME ZONE 'UTC', 'key', $2)
 `
+	// the request journal: every issue writes "... request <id>)" into event_info
+	sqlRequestSeen = `
+SELECT 1
+FROM head.brigadier_pro_actions
+WHERE brigade_id = $1 AND event_name = 'key' AND position($2 in event_info) > 0
+LIMIT 1
+`
 )
 
 var (
-	ErrNotFound = errors.New("key not found or revoked already")
-	ErrKeyLimit = errors.New("key limit reached")
+	ErrNotFound         = errors.New("key not found or revoked already")
+	ErrKeyLimit         = errors.New("key limit reached")
+	ErrDuplicateRequest = errors.New("request id already used for this brigade")
 )
 
 // Sync pulls the brigade's goods from the partner and reconciles the rows.
@@ -392,6 +402,118 @@ func IssueKey(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.U
 	}
 
 	return Sync(ctx, db, p, brigadeID)
+}
+
+// Issued is the outcome of IssueKeyFor.
+type Issued struct {
+	Key       *socketkey.Key // the key as the billing admin answered it (nil when its content did not decode)
+	DecodeErr string         // why the content did not decode, if it did not
+	UserDB    int64          // billing user_db_id the good was attached to
+	Report    *Report        // the goods sync right after the creation (nil when that sync failed)
+	SyncErr   string         // why that sync failed, if it did
+	Stored    bool           // the new good is already a row of brigadier_pro_keys (the sync saw it)
+}
+
+// IssueKeyFor creates one key through the billing admin API (Config.IssueStyle
+// admin), which is keyed by Telegram id: the raw id comes from the caller (the
+// bot knows it), is used for the two partner calls only and is kept nowhere;
+// the journal records the billing user_db_id instead. Gates, in order: the
+// request id must be new (the admin API is not idempotent), the per-brigade
+// cap, and the binding guard: the Telegram id's billing user must be the
+// brigade's own one (user_id = obfuscated brigade id), otherwise the good
+// would land on a user the keydesk never lists (ErrBillingUserMismatch,
+// nothing created). The answer carries the key but no good_id, so the row is
+// written by the goods sync that follows (Stored says whether it already did).
+func IssueKeyFor(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, kind, requestID, telegramID string) (*Issued, error) {
+	cfg := p.Config()
+
+	productID, err := cfg.ProductFor(kind)
+	if err != nil {
+		return nil, err
+	}
+
+	if cfg.IssueStyle() != partner.IssueStyleAdmin {
+		return nil, partner.ErrNoAdminAPI
+	}
+
+	if requestID == "" {
+		return nil, fmt.Errorf("%w: empty request id", partner.ErrBadConfig)
+	}
+
+	var seen int
+
+	switch err := db.QueryRow(ctx, sqlRequestSeen, brigadeID, "request "+requestID+")").Scan(&seen); {
+	case err == nil:
+		return nil, fmt.Errorf("%w: %s", ErrDuplicateRequest, requestID)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return nil, fmt.Errorf("request journal: %w", err)
+	}
+
+	before, err := Sync(ctx, db, p, brigadeID)
+	if err != nil {
+		return nil, fmt.Errorf("sync before issue: %w", err)
+	}
+
+	if n := activeCount(before.Rows); cfg.MaxActiveKeys > 0 && n >= cfg.MaxActiveKeys {
+		return nil, fmt.Errorf("%w: brigade %s holds %d active keys, cap %d", ErrKeyLimit, brigadeID, n, cfg.MaxActiveKeys)
+	}
+
+	user, err := p.LookupUser(ctx, telegramID)
+	if err != nil {
+		return nil, fmt.Errorf("billing user of brigade %s: %w", brigadeID, err)
+	}
+
+	if want := cfg.UserID(brigadeID); user.UserID != want {
+		return nil, fmt.Errorf("%w: brigade %s expects billing user %s, the Telegram id is on %s (db %d, since %s)",
+			partner.ErrBillingUserMismatch, brigadeID, want, user.UserID, user.DBID, user.Created)
+	}
+
+	good, _, err := p.IssueFor(ctx, telegramID, productID)
+	if err != nil {
+		return nil, fmt.Errorf("issue %s (product %s) for brigade %s: %w", kind, productID, brigadeID, err)
+	}
+
+	out := &Issued{UserDB: user.DBID}
+
+	key, err := socketkey.DecodeJSON([]byte(good.Content))
+	if err != nil {
+		// the goods list hands out the page link form; accept it here too
+		if k2, err2 := socketkey.Decode(good.Content); err2 == nil {
+			key, err = k2, nil
+		}
+	}
+
+	if err != nil {
+		out.DecodeErr = err.Error()
+	} else {
+		out.Key = key
+	}
+
+	if _, err := db.Exec(ctx, sqlAddAction, brigadeID,
+		fmt.Sprintf("key %s created via the billing admin on user db %d (product %s, request %s)", kind, user.DBID, productID, requestID)); err != nil {
+		return out, fmt.Errorf("add action: %w", err)
+	}
+
+	rep, err := Sync(ctx, db, p, brigadeID)
+	if err != nil {
+		out.SyncErr = err.Error()
+
+		return out, nil
+	}
+
+	out.Report = rep
+
+	if key != nil {
+		for _, r := range rep.Rows {
+			if r.Active() && ((key.VLESS != "" && r.VLESS == key.VLESS) || (key.VLESS == "" && key.SS != "" && r.SS == key.SS)) {
+				out.Stored = true
+
+				break
+			}
+		}
+	}
+
+	return out, nil
 }
 
 func activeCount(rows []Row) (n int) {

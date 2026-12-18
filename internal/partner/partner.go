@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -40,23 +41,48 @@ const (
 	tokenTTL                  = 10 * time.Minute
 	requestTimeout            = 30 * time.Second
 	maxBody                   = 4 << 20
+
+	// The partner dispatches partner_api calls by the token's sub claim, not by
+	// the path: a revoke POST with sub list_keys answered the whole paid-users
+	// feed (2026-12-18). The subjects below are our guesses until Oleg K
+	// confirms them; PRO_REVOKE_SUBJECT / PRO_ISSUE_SUBJECT override.
+	defaultRevokeSubject = "revoke"
+	defaultIssueSubject  = "issue"
+
+	// The billing admin API (the panel's own calls, 2026-12-18): a static
+	// password as Bearer, goods created by Telegram id or e-mail.
+	defaultAdminPath = "/api"
+	adminCreateGood  = "create_new_good"
 )
 
 var (
-	ErrNoIssueEndpoint  = errors.New("the partner has no issue endpoint yet (PRO_ISSUE_URL unset): add the good by hand in the billing admin")
-	ErrNoRevokeEndpoint = errors.New("PRO_REVOKE_URL unset")
-	ErrPartner          = errors.New("partner error")
-	ErrBadConfig        = errors.New("bad partner config")
+	ErrNoIssueEndpoint     = errors.New("the partner has no issue endpoint yet (PRO_ISSUE_URL and PRO_ADMIN_TOKEN unset): add the good by hand in the billing admin")
+	ErrNoRevokeEndpoint    = errors.New("PRO_REVOKE_URL unset")
+	ErrNoAdminAPI          = errors.New("billing admin API not configured (PRO_ADMIN_TOKEN unset)")
+	ErrNoBillingUser       = errors.New("no billing user for this Telegram id: reserve the brigade first")
+	ErrBillingUserMismatch = errors.New("the Telegram id belongs to another billing user than the brigade")
+	ErrBadAnswer           = errors.New("partner answer has the wrong shape")
+	ErrPartner             = errors.New("partner error")
+	ErrBadConfig           = errors.New("bad partner config")
 )
 
 // Config comes from the environment (ckpro.env; OBFS_UUID and VIP_ENDPOINT as
 // in ckvip.env).
 type Config struct {
-	Endpoint   string // VIP_ENDPOINT host, the goods list is POST https://<Endpoint>
-	KeyListURL string // PRO_KEYLIST_URL, default https://<Endpoint>
-	RevokeURL  string // PRO_REVOKE_URL, e.g. https://<admin host>/partner_api/revoke
-	IssueURL   string // PRO_ISSUE_URL, empty until the partner has one
-	Issuer     string // PRO_PARTNER_ISSUER: iss claim of the goods-list token, default keydesk
+	Endpoint      string // VIP_ENDPOINT host, the goods list is POST https://<Endpoint>
+	KeyListURL    string // PRO_KEYLIST_URL, default https://<Endpoint>
+	RevokeURL     string // PRO_REVOKE_URL, e.g. https://<admin host>/partner_api/revoke
+	RevokeSubject string // PRO_REVOKE_SUBJECT: sub claim of the revoke token (the partner dispatches by it), default revoke
+	IssueURL      string // PRO_ISSUE_URL, a partner_api issue keyed by user_id; empty until the partner has one
+	IssueSubject  string // PRO_ISSUE_SUBJECT: sub claim of that token, default issue
+	Issuer        string // PRO_PARTNER_ISSUER: iss claim of the goods-list token, default keydesk
+
+	// The billing admin API: goods are created there by Telegram id with a
+	// static password as Bearer (PRO_ADMIN_TOKEN); the users lookup checks that
+	// the Telegram id's billing user is the brigade's one before anything is
+	// created. AdminURL defaults to https://<host of PRO_REVOKE_URL>/api.
+	AdminURL   string // PRO_ADMIN_URL
+	AdminToken string // PRO_ADMIN_TOKEN, never logged
 
 	ObfsUUID uuid.UUID // OBFS_UUID with bytes 6 and 8 masked, as in ckvip
 	KeyFile  string    // keydesk-jwt.key, the ministry's partner-facing signing key
@@ -74,15 +100,33 @@ const DefaultMaxActiveKeys = 200
 // configured, callers then skip the partner entirely.
 func ConfigFromEnv() (Config, error) {
 	cfg := Config{
-		Endpoint:     strings.TrimSpace(os.Getenv("VIP_ENDPOINT")),
-		KeyListURL:   strings.TrimSpace(os.Getenv("PRO_KEYLIST_URL")),
-		RevokeURL:    strings.TrimSpace(os.Getenv("PRO_REVOKE_URL")),
-		IssueURL:     strings.TrimSpace(os.Getenv("PRO_ISSUE_URL")),
-		Issuer:       strings.TrimSpace(os.Getenv("PRO_PARTNER_ISSUER")),
-		ProductBasic: splitList(os.Getenv("PRO_PRODUCT_BASIC")),
-		ProductUnlim: splitList(os.Getenv("PRO_PRODUCT_UNLIM")),
+		Endpoint:      strings.TrimSpace(os.Getenv("VIP_ENDPOINT")),
+		KeyListURL:    strings.TrimSpace(os.Getenv("PRO_KEYLIST_URL")),
+		RevokeURL:     strings.TrimSpace(os.Getenv("PRO_REVOKE_URL")),
+		RevokeSubject: strings.TrimSpace(os.Getenv("PRO_REVOKE_SUBJECT")),
+		IssueURL:      strings.TrimSpace(os.Getenv("PRO_ISSUE_URL")),
+		IssueSubject:  strings.TrimSpace(os.Getenv("PRO_ISSUE_SUBJECT")),
+		Issuer:        strings.TrimSpace(os.Getenv("PRO_PARTNER_ISSUER")),
+		AdminURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("PRO_ADMIN_URL")), "/"),
+		AdminToken:    strings.TrimSpace(os.Getenv("PRO_ADMIN_TOKEN")),
+		ProductBasic:  splitList(os.Getenv("PRO_PRODUCT_BASIC")),
+		ProductUnlim:  splitList(os.Getenv("PRO_PRODUCT_UNLIM")),
 
 		MaxActiveKeys: DefaultMaxActiveKeys,
+	}
+
+	if cfg.RevokeSubject == "" {
+		cfg.RevokeSubject = defaultRevokeSubject
+	}
+
+	if cfg.IssueSubject == "" {
+		cfg.IssueSubject = defaultIssueSubject
+	}
+
+	if cfg.AdminURL == "" && cfg.RevokeURL != "" {
+		if u, err := url.Parse(cfg.RevokeURL); err == nil && u.Host != "" {
+			cfg.AdminURL = u.Scheme + "://" + u.Host + defaultAdminPath
+		}
 	}
 
 	if v := strings.TrimSpace(os.Getenv("PRO_MAX_ACTIVE_KEYS")); v != "" {
@@ -173,6 +217,26 @@ func lookupKeyFile(explicit string) (string, error) {
 	}
 
 	return "", fmt.Errorf("%w: %s not found in %s", ErrBadConfig, keydeskJwtPrivkeyFileName, strings.Join(candidates, ", "))
+}
+
+// Issue styles: how a key is created at the partner.
+const (
+	IssueStyleNone  = ""      // nothing configured: by hand in the billing admin
+	IssueStyleAdmin = "admin" // the billing admin API, by Telegram id, static password
+	IssueStyleAPI   = "api"   // a partner_api endpoint keyed by user_id (not provided yet)
+)
+
+// IssueStyle picks the way keys are created: the admin API when its token is
+// set, else the partner_api endpoint when its URL is set, else none.
+func (c Config) IssueStyle() string {
+	switch {
+	case c.AdminToken != "" && c.AdminURL != "":
+		return IssueStyleAdmin
+	case c.IssueURL != "":
+		return IssueStyleAPI
+	default:
+		return IssueStyleNone
+	}
 }
 
 // Enabled: at least one PRO product id is known.
@@ -285,11 +349,17 @@ func (c *Client) Config() Config {
 // token mints a short-lived token. For the goods list the token looks like a
 // keydesk token of the brigade (iss keydesk, sub = partner user id, aud
 // keydesk+socket, vip true); for the partner_api calls it looks like the ckvip
-// feed token (iss ministry, sub list_keys, aud ministry+socket).
-func (c *Client) token(forBrigade *uuid.UUID) (string, error) {
+// feed token (iss ministry, aud ministry+socket) with the given subject, which
+// is what the partner dispatches on: sub list_keys is the feed, so revoke and
+// issue must carry their own subjects (Config.RevokeSubject / IssueSubject).
+func (c *Client) token(forBrigade *uuid.UUID, subject string) (string, error) {
+	if subject == "" {
+		subject = ministrySubject
+	}
+
 	opts := jwtsvc.KeydeskTokenOptions{
 		Issuer:        "ministry",
-		Subject:       ministrySubject,
+		Subject:       subject,
 		Audience:      []string{"ministry", "socket"},
 		SigningMethod: c.method,
 		VipURL:        c.cfg.Endpoint,
@@ -309,7 +379,14 @@ func (c *Client) token(forBrigade *uuid.UUID) (string, error) {
 	return issuer.Sign(issuer.CreateToken(tokenTTL, vip))
 }
 
+// do POSTs a JSON body (or nothing) with a bearer.
 func (c *Client) do(ctx context.Context, url, token string, body any) (int, []byte, error) {
+	return c.doMethod(ctx, http.MethodPost, url, token, body)
+}
+
+// doMethod is the one HTTP call of the client. The bearer never reaches an
+// error message or a log line: errors quote the answer, never the request.
+func (c *Client) doMethod(ctx context.Context, method, url, token string, body any) (int, []byte, error) {
 	var rd io.Reader
 
 	if body != nil {
@@ -321,7 +398,7 @@ func (c *Client) do(ctx context.Context, url, token string, body any) (int, []by
 		rd = bytes.NewReader(b)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, rd)
+	req, err := http.NewRequestWithContext(ctx, method, url, rd)
 	if err != nil {
 		return 0, nil, fmt.Errorf("request: %w", err)
 	}
@@ -349,7 +426,7 @@ func (c *Client) do(ctx context.Context, url, token string, body any) (int, []by
 
 // Goods lists the goods of one partner user (brigade) with their content.
 func (c *Client) Goods(ctx context.Context, userID uuid.UUID) ([]Good, []byte, error) {
-	tok, err := c.token(&userID)
+	tok, err := c.token(&userID, "")
 	if err != nil {
 		return nil, nil, fmt.Errorf("token: %w", err)
 	}
@@ -386,12 +463,14 @@ func (c *Client) Goods(ctx context.Context, userID uuid.UUID) ([]Good, []byte, e
 
 // Revoke deactivates one good. A partner answer that the good is already
 // revoked counts as success (the callers reconcile with Goods afterwards).
+// An answer shaped like the goods feed means the token subject was taken for
+// list_keys and nothing was revoked: that is an error, never a success.
 func (c *Client) Revoke(ctx context.Context, goodID string) ([]byte, error) {
 	if c.cfg.RevokeURL == "" {
 		return nil, ErrNoRevokeEndpoint
 	}
 
-	tok, err := c.token(nil)
+	tok, err := c.token(nil, c.cfg.RevokeSubject)
 	if err != nil {
 		return nil, fmt.Errorf("token: %w", err)
 	}
@@ -401,19 +480,47 @@ func (c *Client) Revoke(ctx context.Context, goodID string) ([]byte, error) {
 		return nil, fmt.Errorf("revoke: %w", err)
 	}
 
+	if err := checkNotFeed("revoke", goodID, payload); err != nil {
+		return payload, err
+	}
+
 	return payload, checkStatus("revoke", status, payload)
 }
 
-// Issue asks the partner for a new good of a product for the user. The
-// request and answer shapes are the ones we asked Oleg K. for
-// (PRO_STATE_TRIAL.md 7, call block 1); the callers pick the new good up with
-// Goods, so only the result flag of the answer is read here.
+// checkNotFeed rejects a 200 whose data is a goods list of other goods: the
+// partner answered the list_keys action instead of ours.
+func checkNotFeed(what, goodID string, payload []byte) error {
+	var r struct {
+		Data []struct {
+			GoodID string `json:"good_id"`
+		} `json:"data"`
+	}
+
+	if json.Unmarshal(payload, &r) != nil || len(r.Data) == 0 {
+		return nil
+	}
+
+	for _, g := range r.Data {
+		if g.GoodID != goodID {
+			return fmt.Errorf("%w: %s answered a goods list of %d rows (the token subject was taken for list_keys; check PRO_%s_SUBJECT)",
+				ErrBadAnswer, what, len(r.Data), strings.ToUpper(what))
+		}
+	}
+
+	return nil
+}
+
+// Issue asks the partner for a new good of a product for the user through a
+// partner_api endpoint keyed by user_id (PRO_ISSUE_URL; the shape we asked
+// Oleg K. for, PRO_STATE_TRIAL.md 7, call block 1). The callers pick the new
+// good up with Goods, so only the result flag of the answer is read here. For
+// the billing admin API see IssueFor.
 func (c *Client) Issue(ctx context.Context, userID uuid.UUID, productID, requestID string) ([]byte, error) {
 	if c.cfg.IssueURL == "" {
 		return nil, ErrNoIssueEndpoint
 	}
 
-	tok, err := c.token(nil)
+	tok, err := c.token(nil, c.cfg.IssueSubject)
 	if err != nil {
 		return nil, fmt.Errorf("token: %w", err)
 	}
@@ -428,7 +535,126 @@ func (c *Client) Issue(ctx context.Context, userID uuid.UUID, productID, request
 		return nil, fmt.Errorf("issue: %w", err)
 	}
 
+	if err := checkNotFeed("issue", "", payload); err != nil {
+		return payload, err
+	}
+
 	return payload, checkStatus("issue", status, payload)
+}
+
+// AdminUser is one row of the billing admin's users lookup.
+type AdminUser struct {
+	DBID       int64     // user_db_id
+	UserID     uuid.UUID // user_id: for a reserved brigade this is the obfuscated brigade id
+	TelegramID string    // user_telegram_id
+	Email      string    // user_email
+	Created    string    // user_creation_datetime
+}
+
+// IssuedGood is what the billing admin answers to a created good.
+type IssuedGood struct {
+	UserIdentity string // the Telegram id or e-mail the good was attached to
+	Content      string // good_content: the key document (JSON in clear, see socketkey.DecodeJSON)
+}
+
+// LookupUser finds the billing user of a Telegram id through the admin API.
+// ErrNoBillingUser when there is none. The Telegram id is used for the call
+// only and does not end up anywhere else.
+func (c *Client) LookupUser(ctx context.Context, telegramID string) (*AdminUser, error) {
+	if c.cfg.IssueStyle() != IssueStyleAdmin {
+		return nil, ErrNoAdminAPI
+	}
+
+	telegramID = strings.TrimSpace(telegramID)
+	if telegramID == "" {
+		return nil, fmt.Errorf("%w: empty Telegram id", ErrBadConfig)
+	}
+
+	u := c.cfg.AdminURL + "/users?user_telegram_id=" + url.QueryEscape(telegramID)
+
+	status, payload, err := c.doMethod(ctx, http.MethodGet, u, c.cfg.AdminToken, nil)
+	if err != nil {
+		return nil, fmt.Errorf("users lookup: %w", err)
+	}
+
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("%w: users lookup: HTTP %d: %.200s", ErrPartner, status, payload)
+	}
+
+	var r struct {
+		Total int `json:"total"`
+		Data  []struct {
+			DBID       int64  `json:"user_db_id"`
+			UserID     string `json:"user_id"`
+			TelegramID string `json:"user_telegram_id"`
+			Email      string `json:"user_email"`
+			Created    string `json:"user_creation_datetime"`
+		} `json:"data"`
+	}
+
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return nil, fmt.Errorf("%w: users lookup: %w: %.200s", ErrBadAnswer, err, payload)
+	}
+
+	for _, d := range r.Data {
+		if d.TelegramID != telegramID {
+			continue
+		}
+
+		id, err := uuid.Parse(d.UserID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: users lookup: user_id %q: %w", ErrBadAnswer, d.UserID, err)
+		}
+
+		return &AdminUser{DBID: d.DBID, UserID: id, TelegramID: d.TelegramID, Email: d.Email, Created: d.Created}, nil
+	}
+
+	return nil, ErrNoBillingUser
+}
+
+// IssueFor creates one good of a product for a Telegram id through the billing
+// admin API (the panel's "Add goods"). The answer carries the key document at
+// once but no good_id; the callers store the decoded key and let the next
+// goods sync attach the good_id. No idempotency on the partner side: the
+// callers must guard with their own request journal before calling.
+func (c *Client) IssueFor(ctx context.Context, telegramID, productID string) (*IssuedGood, []byte, error) {
+	if c.cfg.IssueStyle() != IssueStyleAdmin {
+		return nil, nil, ErrNoAdminAPI
+	}
+
+	telegramID = strings.TrimSpace(telegramID)
+	if telegramID == "" || productID == "" {
+		return nil, nil, fmt.Errorf("%w: empty Telegram id or product", ErrBadConfig)
+	}
+
+	body := map[string]string{"action": adminCreateGood, "product_id": productID, "user_idenity": telegramID}
+
+	status, payload, err := c.doMethod(ctx, http.MethodPost, c.cfg.AdminURL+"/goods", c.cfg.AdminToken, body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create good: %w", err)
+	}
+
+	if status < 200 || status >= 300 {
+		return nil, payload, fmt.Errorf("%w: create good: HTTP %d: %.200s", ErrPartner, status, payload)
+	}
+
+	var r struct {
+		Data struct {
+			UserIdentity string `json:"user_identity"`
+			Content      string `json:"good_content"`
+		} `json:"data"`
+		Error json.RawMessage `json:"error"`
+	}
+
+	if err := json.Unmarshal(payload, &r); err != nil {
+		return nil, payload, fmt.Errorf("%w: create good: %w: %.200s", ErrBadAnswer, err, payload)
+	}
+
+	if r.Data.Content == "" {
+		return nil, payload, fmt.Errorf("%w: create good: no good_content in the answer: %.200s", ErrBadAnswer, payload)
+	}
+
+	return &IssuedGood{UserIdentity: r.Data.UserIdentity, Content: r.Data.Content}, payload, nil
 }
 
 func checkStatus(what string, status int, payload []byte) error {

@@ -14,14 +14,17 @@ import (
 )
 
 // Fake answers Goods from its map, records Revoke and Issue calls, and can
-// fail revokes of chosen goods.
+// fail revokes of chosen goods. Users maps a Telegram id to its billing user
+// for the admin-style path (LookupUser / IssueFor); AdminStyle switches the
+// config to it.
 type Fake struct {
 	mu sync.Mutex
 
 	Cfg       partner.Config
 	Lists     map[uuid.UUID][]partner.Good // per partner user id
+	Users     map[string]partner.AdminUser // per Telegram id
 	Revoked   []string
-	Issued    []string // "<user>|<product>|<request>"
+	Issued    []string // "<user>|<product>|<request>" (api style) or "<telegram>|<product>" (admin style)
 	FailGoods map[string]bool
 	Serial    int
 }
@@ -32,21 +35,76 @@ func New(basic, unlim string) *Fake {
 		RevokeURL: "https://fake/revoke", IssueURL: "https://fake/issue", Issuer: "keydesk"}
 	cfg.ObfsUUID = partner.MaskObfs(uuid.MustParse("d8fc0859-c1a4-4d29-94e1-4fdea70ff8b8"))
 
-	return &Fake{Cfg: cfg, Lists: map[uuid.UUID][]partner.Good{}, FailGoods: map[string]bool{}}
+	return &Fake{Cfg: cfg, Lists: map[uuid.UUID][]partner.Good{}, Users: map[string]partner.AdminUser{}, FailGoods: map[string]bool{}}
+}
+
+// AdminStyle turns the fake into the billing-admin issue style (no partner_api issue).
+func (f *Fake) AdminStyle() *Fake {
+	f.Cfg.IssueURL = ""
+	f.Cfg.AdminURL = "https://fake/api"
+	f.Cfg.AdminToken = "fake-admin-password"
+
+	return f
 }
 
 func (f *Fake) Config() partner.Config { return f.Cfg }
 
+// Doc builds the key document (JSON in clear) with the given name and host.
+func Doc(name, host string) string {
+	return fmt.Sprintf(`{"config":{"name":%q,"version":1},"protocol0":{"id":"11111111-2222-4333-8444-555555555555","port":443,"address":%q,"shortId":"ab","publicKey":"pk","serverName":"www.example.com"},"shadowsocks":{"host":%q,"port":1234,"cipher":"chacha20-ietf-poly1305","password":"pw"},"subscription":["https://sub.example/%s"]}`, name, host, host, name)
+}
+
 // Content builds a decodable good_content link with the given name and host.
 func Content(name, host string) string {
-	doc := fmt.Sprintf(`{"config":{"name":%q,"version":1},"protocol0":{"id":"11111111-2222-4333-8444-555555555555","port":443,"address":%q,"shortId":"ab","publicKey":"pk","serverName":"www.example.com"},"shadowsocks":{"host":%q,"port":1234,"cipher":"chacha20-ietf-poly1305","password":"pw"},"subscription":["https://sub.example/%s"]}`, name, host, host, name)
-
-	tok, err := socketkey.Encode([]byte(doc))
+	tok, err := socketkey.Encode([]byte(Doc(name, host)))
 	if err != nil {
 		panic(err)
 	}
 
 	return "https://s3.amazonaws.com/storage-current/g19n.html?search=" + tok
+}
+
+// LookupUser answers from Users; ErrNoBillingUser for an unknown Telegram id.
+func (f *Fake) LookupUser(_ context.Context, telegramID string) (*partner.AdminUser, error) {
+	if f.Cfg.IssueStyle() != partner.IssueStyleAdmin {
+		return nil, partner.ErrNoAdminAPI
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	u, ok := f.Users[telegramID]
+	if !ok {
+		return nil, partner.ErrNoBillingUser
+	}
+
+	return &u, nil
+}
+
+// IssueFor creates a good on the Telegram id's billing user and answers the
+// key document in clear, like the billing admin does (no good_id, not
+// idempotent: every call makes a new good).
+func (f *Fake) IssueFor(_ context.Context, telegramID, productID string) (*partner.IssuedGood, []byte, error) {
+	if f.Cfg.IssueStyle() != partner.IssueStyleAdmin {
+		return nil, nil, partner.ErrNoAdminAPI
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	u, ok := f.Users[telegramID]
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: create good: HTTP 404: no such user", partner.ErrPartner)
+	}
+
+	f.Issued = append(f.Issued, telegramID+"|"+productID)
+	f.Serial++
+
+	id := fmt.Sprintf("issued-%d", f.Serial)
+	doc := Doc("VPN_"+id, id+".example")
+	f.Lists[u.UserID] = append(f.Lists[u.UserID], f.Good(u.UserID, id, productID, Content("VPN_"+id, id+".example")))
+
+	return &partner.IssuedGood{UserIdentity: telegramID, Content: doc}, []byte(`{"data":{}}`), nil
 }
 
 // Set replaces the goods of a user.

@@ -86,7 +86,46 @@ func TestClient(t *testing.T) {
 
 	var revoked []string
 
+	const adminPassword = "admin-password-not-a-jwt"
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// the billing admin API: a static password as bearer, GET for lookups
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if r.Header.Get("Authorization") != "Bearer "+adminPassword {
+				w.WriteHeader(http.StatusForbidden)
+				w.Write([]byte(`{"error":"No valid credentials"}`))
+
+				return
+			}
+
+			switch {
+			case r.URL.Path == "/api/users" && r.Method == http.MethodGet:
+				if r.URL.Query().Get("user_telegram_id") != "331826578" {
+					w.Write([]byte(`{"database":"vip","page":1,"limit":100,"total":0,"data":[]}`))
+
+					return
+				}
+
+				w.Write([]byte(`{"database":"vip","page":1,"limit":100,"total":1,"data":[{"user_db_id":23450,"user_id":"` + user.String() +
+					`","user_creation_datetime":"2026-04-15 04:42:48","user_email":null,"user_telegram_id":"331826578","user_telegram_nick":null}]}`))
+			case r.URL.Path == "/api/goods" && r.Method == http.MethodPost:
+				body, _ := io.ReadAll(r.Body)
+
+				var m map[string]string
+				json.Unmarshal(body, &m)
+
+				if m["action"] != "create_new_good" || m["user_idenity"] != "331826578" || m["product_id"] != "6483dac0-72a3-43b5-9e9b-85e55ed19bdb" {
+					t.Errorf("create good body: %s", body)
+				}
+
+				w.Write([]byte(`{"data":{"user_identity":"331826578","good_content":"{\"config\":{\"version\":1,\"name\":\"VPN_12_1\",\"domain\":\"media.example\",\"extended\":0},\"protocol0\":{\"publicKey\":\"pk\",\"id\":\"532c5a27-fda3-4346-8cfa-019dbbe6f247\",\"shortId\":\"b34c\",\"address\":\"media.example\",\"port\":443,\"serverName\":\"www.google.com\"},\"shadowsocks\":{\"host\":\"media.example\",\"port\":39149,\"cipher\":\"chacha20-ietf-poly1305\",\"password\":\"pw\"}}"}}`))
+			default:
+				t.Errorf("unexpected admin call %s %s", r.Method, r.URL.Path)
+			}
+
+			return
+		}
+
 		if r.Method != http.MethodPost {
 			t.Errorf("method %s", r.Method)
 		}
@@ -105,7 +144,7 @@ func TestClient(t *testing.T) {
 				{"user_id": uuid.New().String(), "good_id": "other", "good_content": "x"},
 			}})
 		case "/partner_api/revoke":
-			if claims["iss"] != "ministry" || claims["sub"] != ministrySubject {
+			if claims["iss"] != "ministry" || claims["sub"] != defaultRevokeSubject {
 				t.Errorf("revoke token claims: %v", claims)
 			}
 
@@ -120,6 +159,9 @@ func TestClient(t *testing.T) {
 				w.Write([]byte(`{"result":"success"}`))
 			case "g1-again":
 				w.Write([]byte(`{"result":"error","message":"good already revoked"}`))
+			case "feed":
+				// what the partner did on 2026-12-18 with a list_keys token: the whole feed, HTTP 200
+				w.Write([]byte(`{"result":"success","data":[{"user_id":"` + uuid.New().String() + `","good_id":"a1","product_id":"fafe1be0-79c8-4c1c-8351-a4c3947e5e50"},{"user_id":"` + uuid.New().String() + `","good_id":"a2"}]}`))
 			default:
 				w.WriteHeader(http.StatusBadRequest)
 				w.Write([]byte(`{"result":"error","message":"no such good"}`))
@@ -132,6 +174,18 @@ func TestClient(t *testing.T) {
 
 	cfg.KeyListURL = srv.URL + "/"
 	cfg.RevokeURL = srv.URL + "/partner_api/revoke"
+	cfg.RevokeSubject = defaultRevokeSubject
+
+	if cfg.IssueStyle() != IssueStyleNone {
+		t.Fatalf("issue style without admin token or issue url: %q", cfg.IssueStyle())
+	}
+
+	cfg.AdminURL = srv.URL + "/api"
+	cfg.AdminToken = adminPassword
+
+	if cfg.IssueStyle() != IssueStyleAdmin {
+		t.Fatalf("issue style with admin token: %q", cfg.IssueStyle())
+	}
 
 	c, err := New(cfg, srv.Client())
 	if err != nil {
@@ -139,6 +193,33 @@ func TestClient(t *testing.T) {
 	}
 
 	ctx := context.Background()
+
+	if _, err := c.Revoke(ctx, "feed"); err == nil || !strings.Contains(err.Error(), "goods list") {
+		t.Fatalf("a feed-shaped answer must not count as a revoke: %v", err)
+	}
+
+	u, err := c.LookupUser(ctx, "331826578")
+	if err != nil || u.UserID != user || u.DBID != 23450 || u.Created != "2026-04-15 04:42:48" {
+		t.Fatalf("lookup: %+v %v", u, err)
+	}
+
+	if _, err := c.LookupUser(ctx, "1"); err != ErrNoBillingUser {
+		t.Fatalf("lookup of an unknown Telegram id: %v", err)
+	}
+
+	issued, _, err := c.IssueFor(ctx, "331826578", "6483dac0-72a3-43b5-9e9b-85e55ed19bdb")
+	if err != nil || issued.UserIdentity != "331826578" || !strings.Contains(issued.Content, `"name":"VPN_12_1"`) {
+		t.Fatalf("issue for: %+v %v", issued, err)
+	}
+
+	bad := cfg
+	bad.AdminToken = "wrong"
+
+	if c2, err := New(bad, srv.Client()); err != nil {
+		t.Fatal(err)
+	} else if _, err := c2.LookupUser(ctx, "331826578"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("wrong admin password must fail with 403: %v", err)
+	}
 
 	goods, _, err := c.Goods(ctx, user)
 	if err != nil {
@@ -213,5 +294,26 @@ func TestConfigFromEnvDisabled(t *testing.T) {
 
 	if cfg, err := ConfigFromEnv(); err != nil || cfg.MaxActiveKeys != 200 {
 		t.Fatalf("PRO_MAX_ACTIVE_KEYS: %+v %v", cfg, err)
+	}
+
+	// subjects default, the admin URL follows the revoke host once a token is set
+	cfg, err = ConfigFromEnv()
+	if err != nil || cfg.RevokeSubject != defaultRevokeSubject || cfg.IssueSubject != defaultIssueSubject || cfg.IssueStyle() != IssueStyleNone {
+		t.Fatalf("defaults: %+v %v", cfg, err)
+	}
+
+	t.Setenv("PRO_REVOKE_URL", "https://dbffa4ca.ffdev.cc/partner_api/revoke")
+	t.Setenv("PRO_ADMIN_TOKEN", "pw")
+	t.Setenv("PRO_REVOKE_SUBJECT", "revoke_good")
+
+	cfg, err = ConfigFromEnv()
+	if err != nil || cfg.AdminURL != "https://dbffa4ca.ffdev.cc/api" || cfg.IssueStyle() != IssueStyleAdmin || cfg.RevokeSubject != "revoke_good" {
+		t.Fatalf("admin style: %+v %v", cfg, err)
+	}
+
+	t.Setenv("PRO_ADMIN_URL", "https://other.example/api/")
+
+	if cfg, err := ConfigFromEnv(); err != nil || cfg.AdminURL != "https://other.example/api" {
+		t.Fatalf("explicit admin url: %+v %v", cfg, err)
 	}
 }

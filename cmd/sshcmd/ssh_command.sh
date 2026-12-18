@@ -29,7 +29,7 @@ if [ "createbrigade" = "${cmd}" ]; then
 elif [ "restorebrigadier" = "${cmd}" ]; then
     "${basedir}"/restorebrigadier "$@"
 elif [ "protrial" = "${cmd}" ]; then
-    PRO_TRIAL_DAYS="${PRO_TRIAL_DAYS}" PRO_TRIALS_CLOSED="${PRO_TRIALS_CLOSED}" "${basedir}"/protrial "$@"
+    OBFS_UUID="${OBFS_UUID}" PRO_TRIAL_DAYS="${PRO_TRIAL_DAYS}" PRO_TRIALS_CLOSED="${PRO_TRIALS_CLOSED}" "${basedir}"/protrial "$@"
 elif [ "checkbrigadier" = "${cmd}" ]; then
     OBFS_UUID="${OBFS_UUID}" "${basedir}"/checkbrigadier "$@"
 elif [ "synclabels" = "${cmd}" ]; then

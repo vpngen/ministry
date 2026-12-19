@@ -19,6 +19,7 @@ const (
 	sshkeyRemoteUsername = "_valera_" // realm dispatcher user, as in ckvip
 	sshkeyDefaultPath    = "/etc/vgdept"
 	defaultGraceDays     = 7 // PRO_STATE_TRIAL.md row 32: one week after paid_until
+	defaultKeysRevokeDelayDays = 5 // Yusup 2026-12-19: days to pay after PRO ended before the socket keys go
 
 	defaultKeysSyncMinutes = 10 // PRO_KEYS_SYNC_MINUTES: how often a PRO brigade's goods list is pulled
 	defaultPartnerMaxCalls = 20 // PRO_PARTNER_MAX_CALLS: brigades touched per run and step
@@ -41,6 +42,8 @@ type config struct {
 	keysSyncEvery time.Duration
 	partnerMax    int
 	includedKeys  int
+	includedKind  string // PRO_INCLUDED_KIND: basic (default) | unlim
+	keysRevokeDelay time.Duration // PRO_KEYS_REVOKE_DELAY_DAYS: keys of an ended brigade are revoked this long after the end (days to pay)
 
 	cardsPerRun   int // cards.go
 	cardsLowWater int
@@ -69,6 +72,25 @@ func parseArgs() (config, error) {
 	cfg.keysSyncEvery = time.Duration(defaultKeysSyncMinutes) * time.Minute
 	cfg.partnerMax = defaultPartnerMaxCalls
 	cfg.includedKeys = defaultIncludedKeys
+	cfg.includedKind = partner.KindBasic
+	cfg.keysRevokeDelay = time.Duration(defaultKeysRevokeDelayDays) * 24 * time.Hour
+
+	if v := strings.TrimSpace(os.Getenv("PRO_KEYS_REVOKE_DELAY_DAYS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return cfg, fmt.Errorf("PRO_KEYS_REVOKE_DELAY_DAYS %q: %w", v, errBadConfig)
+		}
+
+		cfg.keysRevokeDelay = time.Duration(n) * 24 * time.Hour
+	}
+
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("PRO_INCLUDED_KIND"))); v != "" {
+		if v != partner.KindBasic && v != partner.KindUnlim {
+			return cfg, fmt.Errorf("PRO_INCLUDED_KIND %q: want basic or unlim", v)
+		}
+
+		cfg.includedKind = v
+	}
 	cfg.cardsPerRun = defaultCardsPerRun
 	cfg.cardsLowWater = defaultCardsLowWater
 

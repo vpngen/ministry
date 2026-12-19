@@ -32,7 +32,7 @@ func TestKeysStep(t *testing.T) {
 	fake.Set(fake.Cfg.UserID(paid), fake.Good(fake.Cfg.UserID(paid), "p1", testBasic, prokeystest.Content("VPN_p1", "p1.example")))
 	fake.Set(fake.Cfg.UserID(ended), fake.Good(fake.Cfg.UserID(ended), "e1", testUnlim, prokeystest.Content("VPN_e1", "e1.example")))
 
-	cfg := config{keysSyncEvery: 10 * time.Minute, partnerMax: 20, includedKeys: 3, silent: true}
+	cfg := config{keysSyncEvery: 10 * time.Minute, partnerMax: 20, includedKeys: 3, silent: true} // keysRevokeDelay 0: revoke at once
 
 	// run 1: the paid and trial brigades are pulled (the ended one is not PRO any more, nothing stored for it yet)
 	if err := runKeys(ctx, db, fake, now, cfg); err != nil {
@@ -150,5 +150,55 @@ func TestKeysStep(t *testing.T) {
 		if strings.HasPrefix(c, fake.Cfg.UserID(paid).String()) || strings.HasPrefix(c, fake.Cfg.UserID(ended).String()) {
 			t.Fatalf("issued for an ended brigade: %s", c)
 		}
+	}
+}
+
+
+// TestKeysRevokeDelay: the keys of an ended brigade survive the delay (the
+// days to pay) and go when it has passed; a brigade that is paid again keeps them.
+func TestKeysRevokeDelay(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	f := newFixture(t, db)
+	now := time.Now().UTC()
+	until := now.Add(10 * 24 * time.Hour)
+
+	ended := f.proBrigade(t, db, "paid", nil, &until)
+
+	fake := prokeystest.New(testBasic, testUnlim)
+	fake.Cfg.IssueURL = ""
+	fake.Set(fake.Cfg.UserID(ended), fake.Good(fake.Cfg.UserID(ended), "k1", testBasic, prokeystest.Content("VPN_k1", "k1.example")))
+
+	cfg := config{keysSyncEvery: 10 * time.Minute, partnerMax: 20, includedKeys: 3, silent: true, keysRevokeDelay: 5 * 24 * time.Hour}
+
+	if err := runKeys(ctx, db, fake, now, cfg); err != nil {
+		t.Fatalf("run 1: %s", err)
+	}
+
+	// PRO ends now: state expired with the journal row ckpro writes
+	if _, err := db.Exec(ctx, "UPDATE head.brigadier_pro SET state = 'expired' WHERE brigade_id = $1", ended); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.Exec(ctx, "INSERT INTO head.brigadier_pro_actions (brigade_id, event_time, event_name, event_info) VALUES ($1, $2, 'end', 'test')", ended, now); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, at := range []time.Duration{time.Minute, 4 * 24 * time.Hour} {
+		if err := runKeys(ctx, db, fake, now.Add(at), cfg); err != nil {
+			t.Fatalf("run at +%s: %s", at, err)
+		}
+
+		if len(fake.Revoked) != 0 {
+			t.Fatalf("revoked inside the delay (+%s): %v", at, fake.Revoked)
+		}
+	}
+
+	if err := runKeys(ctx, db, fake, now.Add(5*24*time.Hour+time.Minute), cfg); err != nil {
+		t.Fatalf("run after the delay: %s", err)
+	}
+
+	if len(fake.Revoked) != 1 || fake.Revoked[0] != "k1" {
+		t.Fatalf("revoked after the delay: %v", fake.Revoked)
 	}
 }

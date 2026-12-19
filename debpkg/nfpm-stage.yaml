@@ -131,6 +131,12 @@ contents:
     mode: 0005
     owner: root
     group: root
+- src: bin/prokey
+  dst: /opt/vg-head-vpnapi/prokey
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
 - src: bin/ckpro
   dst: /opt/vg-head-vpnapi/ckpro
   file_info:

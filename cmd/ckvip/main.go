@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/vpngen/ministry/internal/pgsql"
@@ -47,13 +48,26 @@ func main() {
 		log.Fatalf("%s: Can't create db pool: %s\n", LogTag, err)
 	}
 
-	brigades, raw, err := fetchPaidUsers(c, cfg.obfsUUID, cfg.vipEndpoint)
+	brigades, skipped, raw, err := fetchPaidUsers(c, cfg.obfsUUID, cfg.vipEndpoint, cfg.proProductIDs)
 	if cfg.debug && raw != nil {
 		fmt.Fprintf(os.Stdout, "%s\n", raw)
 	}
 
 	if err != nil {
 		log.Fatalf("%s: Can't fetch paid users: %s\n", LogTag, err)
+	}
+
+	if len(skipped) > 0 && !cfg.silent {
+		products := map[string]int{}
+		for _, u := range skipped {
+			products[strings.ToLower(u.ProductID)]++
+
+			if cfg.debug {
+				fmt.Fprintf(os.Stderr, "Skipped PRO good: user %s product %s (%s), until %s\n", u.UserID, u.ProductID, u.ProductProvider, u.GoodExpiryDateTime)
+			}
+		}
+
+		fmt.Fprintf(os.Stderr, "%s: %d PRO goods left to ckpro (%d products: %v)\n", LogTag, len(skipped), len(products), products)
 	}
 
 	testBrigades, _, err := mockFetchPaidUsers(ctx, db, cfg.mockTelegramIDs)

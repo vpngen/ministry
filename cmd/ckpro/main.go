@@ -104,9 +104,9 @@ func runKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, now time.
 		return err
 	}
 
-	if err := revokeEndedKeys(ctx, db, p, cfg.partnerMax, cfg.silent); err != nil {
+	if err := revokeEndedKeys(ctx, db, p, now, cfg.keysRevokeDelay, cfg.partnerMax, cfg.silent); err != nil {
 		return err
 	}
 
-	return issueIncludedKeys(ctx, db, p, cfg.includedKeys, cfg.partnerMax, cfg.silent)
+	return issueIncludedKeys(ctx, db, p, cfg.includedKeys, cfg.includedKind, cfg.partnerMax, cfg.silent)
 }

@@ -20,7 +20,8 @@ import (
 //     so a key added at the partner (by hand or by issue) lands in
 //     head.brigadier_pro_keys within that window;
 //   - revokes, one good at a time, the keys of brigades whose PRO ended
-//     (state expired or cancelled); leftovers are retried next run;
+//     (state expired or cancelled) PRO_KEYS_REVOKE_DELAY_DAYS ago, the days
+//     the brigadier has to pay; leftovers are retried next run;
 //   - with PRO_ISSUE_URL set, issues the included set once per brigade when it
 //     enters trial or paid (all Basic), journal event keys_included.
 //
@@ -29,7 +30,7 @@ import (
 // handful per run, never more than the cap.
 
 const (
-	ActionKeysIncluded = "keys_included"
+	ActionKeysIncluded = prokeys.ActionKeysIncluded
 
 	sqlBrigadesToSync = `
 SELECT bp.brigade_id
@@ -42,12 +43,21 @@ WHERE d.brigade_id IS NULL
 ORDER BY s.synced_at NULLS FIRST, bp.brigade_id
 LIMIT $2
 `
+	// Ended brigades whose keys are still active, once the revoke delay since
+	// the end has passed. The end is the last 'end' (ckpro) or 'cancel'
+	// (proctl prooff) journal row; a row set by hand without one falls back
+	// to the state's update_time. A brigade that pays within the delay is
+	// 'paid' again and drops out of this list, keys untouched.
 	sqlBrigadesToRevoke = `
 SELECT DISTINCT k.brigade_id, bp.state
 FROM head.brigadier_pro_keys k
 JOIN head.brigadier_pro bp ON bp.brigade_id = k.brigade_id
 WHERE k.revoked_at IS NULL AND k.good_id <> ''
   AND bp.state IN ('expired', 'cancelled')
+  AND COALESCE(
+        (SELECT max(a.event_time) FROM head.brigadier_pro_actions a
+         WHERE a.brigade_id = bp.brigade_id AND a.event_name IN ('end', 'cancel')),
+        bp.update_time) <= $2
 ORDER BY k.brigade_id
 LIMIT $1
 `
@@ -98,8 +108,10 @@ func syncKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, now time
 	return nil
 }
 
-// revokeEndedKeys revokes the partner keys of brigades whose PRO ended.
-func revokeEndedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, maxCalls int, silent bool) error {
+// revokeEndedKeys revokes the partner keys of brigades whose PRO ended at
+// least delay ago (PRO_KEYS_REVOKE_DELAY_DAYS: the days a brigadier has to
+// pay before the keys go).
+func revokeEndedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, now time.Time, delay time.Duration, maxCalls int, silent bool) error {
 	if p.Config().RevokeURL == "" {
 		if !silent {
 			fmt.Fprintf(os.Stderr, "%s: PRO_REVOKE_URL unset, keys of ended brigades are not revoked\n", LogTag)
@@ -108,7 +120,7 @@ func revokeEndedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, m
 		return nil
 	}
 
-	rows, err := db.Query(ctx, sqlBrigadesToRevoke, maxCalls)
+	rows, err := db.Query(ctx, sqlBrigadesToRevoke, maxCalls, now.Add(-delay))
 	if err != nil {
 		return fmt.Errorf("brigades to revoke: %w", err)
 	}
@@ -147,9 +159,13 @@ func revokeEndedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, m
 // Only with a partner_api issue keyed by user_id (PRO_ISSUE_URL): the billing
 // admin API is keyed by Telegram id, which ckpro does not have, so in that
 // style the included set is issued by the bot path at the claim (prokey verb).
-func issueIncludedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, included, maxCalls int, silent bool) error {
+func issueIncludedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, included int, kind string, maxCalls int, silent bool) error {
 	if p.Config().IssueStyle() != partner.IssueStyleAPI || included <= 0 {
 		return nil
+	}
+
+	if kind == "" {
+		kind = partner.KindBasic
 	}
 
 	rows, err := db.Query(ctx, sqlBrigadesToIssue, ActionKeysIncluded, maxCalls)
@@ -180,7 +196,7 @@ func issueIncludedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner,
 		for i := have; i < included; i++ {
 			reqID := fmt.Sprintf("%s-included-%d", id, i)
 
-			if _, err := prokeys.IssueKey(ctx, db, p, id, partner.KindBasic, reqID); err != nil {
+			if _, err := prokeys.IssueKey(ctx, db, p, id, kind, reqID); err != nil {
 				fmt.Fprintf(os.Stderr, "%s: issue included key %d for %s: %s\n", LogTag, i+1, id, err)
 
 				break

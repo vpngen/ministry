@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -185,38 +186,57 @@ func updateVIPRecords(ctx context.Context, db *pgxpool.Pool, brigades map[uuid.U
 
 var ErrInvalidResponse = errors.New("invalid response")
 
-func fetchPaidUsers(c *http.Client, obfsUUID uuid.UUID, ep string) (map[uuid.UUID]VipBrigade, []byte, error) {
+// fetchPaidUsers reads the partner feed and folds it into VIP brigades. Goods
+// of the products in skip (PRO_PRODUCT_IDS: PRO subscriptions and socket keys)
+// are not VIP and are returned separately for the log; ckpro reads them.
+func fetchPaidUsers(c *http.Client, obfsUUID uuid.UUID, ep string, skip map[string]struct{}) (map[uuid.UUID]VipBrigade, []PaidUser, []byte, error) {
 	req, err := http.NewRequest(http.MethodPost, "https://"+ep, nil)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create request: %w", err)
+		return nil, nil, nil, fmt.Errorf("create request: %w", err)
 	}
 
 	resp, err := c.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("do request: %w", err)
+		return nil, nil, nil, fmt.Errorf("do request: %w", err)
 	}
 
 	defer resp.Body.Close()
 
 	payload, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read response body: %w", err)
+		return nil, nil, nil, fmt.Errorf("read response body: %w", err)
 	}
-
-	// OBFS_UUID="d8fc0859-c1a4-4d29-94e1-4fdea70ff8b8"
-	// fmt.Printf("%s\n", payload)
 
 	var userList PaidUsersPesponse
 	if err := json.Unmarshal(payload, &userList); err != nil {
-		return nil, payload, fmt.Errorf("unmarshal response body: %w", err)
+		return nil, nil, payload, fmt.Errorf("unmarshal response body: %w", err)
 	}
 
 	if userList.Result != "success" {
-		return nil, payload, fmt.Errorf("%w: %s", ErrInvalidResponse, userList.Result)
+		return nil, nil, payload, fmt.Errorf("%w: %s", ErrInvalidResponse, userList.Result)
 	}
 
+	brigades, skipped := collectPaidUsers(userList.Data, obfsUUID, skip)
+
+	return brigades, skipped, payload, nil
+}
+
+// collectPaidUsers folds feed rows into one VipBrigade per user (latest expiry
+// wins, goods counted), leaving out the goods of the skipped products. The
+// product id is compared lower-cased; an empty skip set keeps the old
+// behaviour where every good is VIP.
+func collectPaidUsers(data []PaidUser, obfsUUID uuid.UUID, skip map[string]struct{}) (map[uuid.UUID]VipBrigade, []PaidUser) {
 	brigades := make(map[uuid.UUID]VipBrigade, 0)
-	for _, u := range userList.Data {
+
+	var skipped []PaidUser
+
+	for _, u := range data {
+		if _, pro := skip[strings.ToLower(strings.TrimSpace(u.ProductID))]; pro {
+			skipped = append(skipped, u)
+
+			continue
+		}
+
 		brigadeID := obfs2uuid(u.UserID, obfsUUID)
 
 		if brigade, ok := brigades[brigadeID]; ok {
@@ -239,7 +259,7 @@ func fetchPaidUsers(c *http.Client, obfsUUID uuid.UUID, ep string) (map[uuid.UUI
 		}
 	}
 
-	return brigades, payload, nil
+	return brigades, skipped
 }
 
 // mergeTestBrigades folds the fixed set of stage test-account brigades into an

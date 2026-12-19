@@ -22,6 +22,7 @@ go build -C ministry/cmd/reservebrigade -o ../../../bin/reservebrigade
 go build -C ministry/cmd/protrial -o ../../../bin/protrial
 go build -C ministry/cmd/ckpro -o ../../../bin/ckpro
 go build -C ministry/cmd/proctl -o ../../../bin/proctl
+go build -C ministry/cmd/prokey -o ../../../bin/prokey
 
 
 go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.1 # fix go 1.24

@@ -45,6 +45,28 @@ type config struct {
 	// via MOCK_TELEGRAM_IDS instead of hardcoded so prod can simply leave it
 	// unset - an empty set here means no telegram_id is ever a test account.
 	mockTelegramIDs map[int64]struct{}
+
+	// proProductIDs are the partner products that are PRO, not VIP: the PRO
+	// subscriptions and the PRO socket keys (PRO_PRODUCT_IDS, comma separated,
+	// lower-cased). Goods of these products in the feed are skipped here and
+	// read by ckpro. Empty = every good is VIP, as before PRO existed. A VIP
+	// allow-list is impossible: Tribute VIP key purchases carry one product id
+	// each (PRO_STATE_TRIAL.md 8.1).
+	proProductIDs map[string]struct{}
+}
+
+// parseProductIDs splits PRO_PRODUCT_IDS into a lower-cased set.
+func parseProductIDs(raw string) map[string]struct{} {
+	ids := make(map[string]struct{})
+
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			ids[s] = struct{}{}
+		}
+	}
+
+	return ids
 }
 
 func parseMockTelegramIDs(raw string) (map[int64]struct{}, error) {
@@ -108,6 +130,7 @@ func parseArgs() (config, error) {
 	}
 
 	cfg.mockTelegramIDs = mockTelegramIDs
+	cfg.proProductIDs = parseProductIDs(os.Getenv("PRO_PRODUCT_IDS"))
 
 	if !cfg.mock {
 		sshKeyFilename, err := sshVng.LookupForSSHKeyfile(os.Getenv("SSH_KEY"), sshkeyDefaultPath)

@@ -28,6 +28,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,6 +103,7 @@ func usage() {
   proctl prooff   -id <uuid|base32> -reason <text>
   proctl prokey   -id <uuid|base32> -sync
   proctl prokey   -id <uuid|base32> -issue [-kind basic|unlim] [-tg <telegram id>]
+  proctl prokey   -id <uuid|base32> -included -tg <telegram id>
   proctl prokey   -id <uuid|base32> -list
   proctl prokey   -revoke <key_id> [-reason <text>] [-local]
   proctl prokey   -probe (-id <uuid|base32> | -user <partner user id>) [-tg <telegram id>]
@@ -351,7 +353,8 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 	local := fs.Bool("local", false, "with -revoke: mark the row only, do not call the partner")
 	reason := fs.String("reason", "", "note for a revoke")
 	request := fs.String("request", "", "with -issue: idempotency id sent to the partner (default: a new uuid)")
-	tg := fs.String("tg", "", "raw Telegram id of the brigadier: required by -issue with the billing admin API, optional with -probe (binding check); used for the calls only")
+	tg := fs.String("tg", "", "raw Telegram id of the brigadier: required by -issue and -included with the billing admin API, optional with -probe (binding check); used for the calls only")
+	includedSet := fs.Bool("included", false, "issue the included set (PRO_INCLUDED_KEYS of PRO_INCLUDED_KIND) once, by hand for a brigade switched on with proon")
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("prokey: %w", errUsage)
@@ -417,6 +420,29 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 		printReport(name, id, client.Config().UserID(id), rep)
 
 		return nil
+
+	case *includedSet:
+		client, err := partnerClient()
+		if err != nil {
+			return err
+		}
+
+		if client.Config().IssueStyle() != partner.IssueStyleAdmin {
+			return fmt.Errorf("prokey -included needs the billing admin API (PRO_ADMIN_TOKEN): %w", errUsage)
+		}
+
+		if *tg == "" {
+			return fmt.Errorf("prokey -included needs -tg <telegram id>: %w", errUsage)
+		}
+
+		count, includedKind := includedKnobs()
+
+		rep, err := prokeys.IssueIncludedFor(ctx, db, client, id, *tg, includedKind, count)
+		if rep != nil {
+			fmt.Printf("%s (%s): included set %s: %d issued, %d already there\n", name, id, map[bool]string{true: "complete", false: "incomplete"}[rep.Complete], rep.Issued, rep.Had)
+		}
+
+		return err
 
 	case *issue:
 		client, err := partnerClient()
@@ -522,6 +548,24 @@ func printIssued(name string, id uuid.UUID, kind string, out *prokeys.Issued) {
 	default:
 		fmt.Printf("  not in the goods list yet; the next ckpro sync (or proctl prokey -sync) stores it\n")
 	}
+}
+
+// includedKnobs reads PRO_INCLUDED_KEYS (default 3) and PRO_INCLUDED_KIND (default basic), as ckpro and prokey do.
+func includedKnobs() (int, string) {
+	count := 3
+
+	if v := strings.TrimSpace(os.Getenv("PRO_INCLUDED_KEYS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			count = n
+		}
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(os.Getenv("PRO_INCLUDED_KIND")))
+	if kind != partner.KindUnlim {
+		kind = partner.KindBasic
+	}
+
+	return count, kind
 }
 
 // probeKeys prints the partner's goods of one user with the decoded links and,

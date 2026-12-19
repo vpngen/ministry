@@ -151,6 +151,19 @@ FROM head.brigadier_pro_actions
 WHERE brigade_id = $1 AND event_name = 'key' AND position($2 in event_info) > 0
 LIMIT 1
 `
+	sqlAddNamedAction = `
+INSERT INTO head.brigadier_pro_actions (brigade_id, event_time, event_name, event_info)
+VALUES ($1, clock_timestamp() AT TIME ZONE 'UTC', $2, $3)
+`
+	sqlNamedActionSeen = `
+SELECT 1 FROM head.brigadier_pro_actions WHERE brigade_id = $1 AND event_name = $2 LIMIT 1
+`
+)
+
+// Journal event names shared by ckpro and the prokey verb.
+const (
+	ActionKeysIncluded = "keys_included" // the included set of a brigade is complete (idempotency mark)
+	ActionKeyRequested = "key_requested" // the brigadier asked for an extra key (rate limits count these)
 )
 
 var (
@@ -158,6 +171,16 @@ var (
 	ErrKeyLimit         = errors.New("key limit reached")
 	ErrDuplicateRequest = errors.New("request id already used for this brigade")
 )
+
+// AddNamedAction writes a journal row under its own event name (the plain
+// key events use 'key').
+func AddNamedAction(ctx context.Context, db *pgxpool.Pool, brigadeID uuid.UUID, name, info string) error {
+	if _, err := db.Exec(ctx, sqlAddNamedAction, brigadeID, name, info); err != nil {
+		return fmt.Errorf("add action %s: %w", name, err)
+	}
+
+	return nil
+}
 
 // Sync pulls the brigade's goods from the partner and reconciles the rows.
 func Sync(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID) (*Report, error) {
@@ -514,6 +537,79 @@ func IssueKeyFor(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uui
 	}
 
 	return out, nil
+}
+
+// IncludedReport is the outcome of IssueIncludedFor.
+type IncludedReport struct {
+	Issued, Had int  // created by this call, already there before it
+	Complete    bool // the set reached count (or was complete before)
+	Before      bool // the keys_included mark existed before the call: nothing was done
+}
+
+// IssueIncludedFor gives a brigade its included set through the billing admin
+// API: count keys of kind, once per brigade (journal mark ActionKeysIncluded).
+// Keys the partner already lists count towards the set (a VIP brigade may hold
+// some). Request ids are "<brigade>-included-<n>", so a retry after a crash
+// between a creation and the mark never doubles a key (ErrDuplicateRequest
+// counts as "had"). A partner refusal returns the error with the partial
+// report; the mark is written only when the set is complete.
+func IssueIncludedFor(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, telegramID, kind string, count int) (*IncludedReport, error) {
+	rep := &IncludedReport{}
+
+	var one int
+
+	switch err := db.QueryRow(ctx, sqlNamedActionSeen, brigadeID, ActionKeysIncluded).Scan(&one); {
+	case err == nil:
+		rows, err := List(ctx, db, brigadeID)
+		if err != nil {
+			return nil, err
+		}
+
+		rep.Had = activeCount(rows)
+		rep.Complete = true
+		rep.Before = true
+
+		return rep, nil
+	case !errors.Is(err, pgx.ErrNoRows):
+		return nil, fmt.Errorf("journal: %w", err)
+	}
+
+	before, err := Sync(ctx, db, p, brigadeID)
+	if err != nil {
+		return nil, fmt.Errorf("sync before the included set: %w", err)
+	}
+
+	rep.Had = activeCount(before.Rows)
+
+	for i := rep.Had; i < count; i++ {
+		_, err := IssueKeyFor(ctx, db, p, brigadeID, kind, fmt.Sprintf("%s-included-%d", brigadeID, i), telegramID)
+
+		switch {
+		case errors.Is(err, ErrDuplicateRequest):
+			rep.Had++
+
+			continue
+		case errors.Is(err, ErrKeyLimit):
+			return rep, err
+		case err != nil:
+			return rep, err
+		}
+
+		rep.Issued++
+	}
+
+	if rep.Had+rep.Issued < count {
+		return rep, fmt.Errorf("%w: included set incomplete, %d of %d", ErrKeyLimit, rep.Had+rep.Issued, count)
+	}
+
+	rep.Complete = true
+
+	if err := AddNamedAction(ctx, db, brigadeID, ActionKeysIncluded,
+		fmt.Sprintf("included set complete: %d issued, %d already there (%s)", rep.Issued, rep.Had, kind)); err != nil {
+		return rep, err
+	}
+
+	return rep, nil
 }
 
 func activeCount(rows []Row) (n int) {

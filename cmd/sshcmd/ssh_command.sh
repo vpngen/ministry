@@ -30,6 +30,15 @@ elif [ "restorebrigadier" = "${cmd}" ]; then
     "${basedir}"/restorebrigadier "$@"
 elif [ "protrial" = "${cmd}" ]; then
     OBFS_UUID="${OBFS_UUID}" PRO_TRIAL_DAYS="${PRO_TRIAL_DAYS}" PRO_TRIALS_CLOSED="${PRO_TRIALS_CLOSED}" "${basedir}"/protrial "$@"
+elif [ "prokey" = "${cmd}" ]; then
+    # PRO socket keys for the bot; the partner knobs (PRO_PRODUCT_*, PRO_ADMIN_TOKEN) live in ckpro.env
+    if [ -s /etc/vgdept/ckpro.env ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . /etc/vgdept/ckpro.env
+        set +a
+    fi
+    OBFS_UUID="${OBFS_UUID}" "${basedir}"/prokey "$@"
 elif [ "checkbrigadier" = "${cmd}" ]; then
     OBFS_UUID="${OBFS_UUID}" "${basedir}"/checkbrigadier "$@"
 elif [ "synclabels" = "${cmd}" ]; then

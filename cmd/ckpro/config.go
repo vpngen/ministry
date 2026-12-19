@@ -42,7 +42,7 @@ type config struct {
 	keysSyncEvery time.Duration
 	partnerMax    int
 	includedKeys  int
-	includedKind  string // PRO_INCLUDED_KIND: basic (default) | unlim
+	includedKind  string // PRO_INCLUDED_KIND: unlim (default, Nataliia 2026-12-19) | basic
 	keysRevokeDelay time.Duration // PRO_KEYS_REVOKE_DELAY_DAYS: keys of an ended brigade are revoked this long after the end (days to pay)
 
 	cardsPerRun   int // cards.go
@@ -72,7 +72,7 @@ func parseArgs() (config, error) {
 	cfg.keysSyncEvery = time.Duration(defaultKeysSyncMinutes) * time.Minute
 	cfg.partnerMax = defaultPartnerMaxCalls
 	cfg.includedKeys = defaultIncludedKeys
-	cfg.includedKind = partner.KindBasic
+	cfg.includedKind = partner.KindUnlim
 	cfg.keysRevokeDelay = time.Duration(defaultKeysRevokeDelayDays) * 24 * time.Hour
 
 	if v := strings.TrimSpace(os.Getenv("PRO_KEYS_REVOKE_DELAY_DAYS")); v != "" {

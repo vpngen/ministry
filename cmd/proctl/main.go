@@ -550,7 +550,7 @@ func printIssued(name string, id uuid.UUID, kind string, out *prokeys.Issued) {
 	}
 }
 
-// includedKnobs reads PRO_INCLUDED_KEYS (default 3) and PRO_INCLUDED_KIND (default basic), as ckpro and prokey do.
+// includedKnobs reads PRO_INCLUDED_KEYS (default 3) and PRO_INCLUDED_KIND (default unlim), as ckpro and prokey do.
 func includedKnobs() (int, string) {
 	count := 3
 
@@ -561,8 +561,8 @@ func includedKnobs() (int, string) {
 	}
 
 	kind := strings.ToLower(strings.TrimSpace(os.Getenv("PRO_INCLUDED_KIND")))
-	if kind != partner.KindUnlim {
-		kind = partner.KindBasic
+	if kind != partner.KindBasic {
+		kind = partner.KindUnlim
 	}
 
 	return count, kind

@@ -10,7 +10,8 @@
 // -bid the chat's only PRO brigade is taken. An extra key needs state paid (a
 // trial has the included keys only), at most one request per
 // PRO_KEY_ISSUE_MINUTES and PRO_KEY_ISSUES_PER_DAY per brigade, and the cap of
-// internal/prokeys. The included set (PRO_INCLUDED_KEYS Basic keys) is issued
+// internal/prokeys. The included set (PRO_INCLUDED_KEYS keys of
+// PRO_INCLUDED_KIND, Unlim by Nataliia's decision of 2026-12-19) is issued
 // once per brigade in state trial or paid, journal event keys_included, so a
 // retry never doubles it. Keys are created through the billing admin API
 // (internal/partner, PRO_ADMIN_TOKEN) by the raw Telegram id the bot passes;
@@ -109,7 +110,7 @@ type config struct {
 	dbURL        string
 	obfsUUID     uuid.UUID
 	included     int
-	includedKind string // PRO_INCLUDED_KIND: basic (default) | unlim; Nataliia's texts say "three Unlim keys"
+	includedKind string // PRO_INCLUDED_KIND: unlim (default, Nataliia 2026-12-19: "все анлим") | basic
 	issueEvery   time.Duration
 	issuesPerDay int
 }
@@ -217,7 +218,7 @@ func parseArgs() (args, error) {
 }
 
 func readConfigs() (config, error) {
-	cfg := config{dbURL: os.Getenv("DB_URL"), included: defaultIncludedKeys, includedKind: partner.KindBasic,
+	cfg := config{dbURL: os.Getenv("DB_URL"), included: defaultIncludedKeys, includedKind: partner.KindUnlim,
 		issueEvery: defaultIssueMinutes * time.Minute, issuesPerDay: defaultIssuesPerDay}
 	if cfg.dbURL == "" {
 		cfg.dbURL = defaultDatabaseURL

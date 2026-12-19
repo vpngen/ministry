@@ -112,7 +112,7 @@ func TestKeysStep(t *testing.T) {
 		}
 	}
 
-	// the partner gets an issue endpoint: the trial brigade receives its included Basic keys once
+	// the partner gets an issue endpoint: the trial brigade receives its included keys once (Unlim by default)
 	fake.Cfg.IssueURL = "https://fake/issue"
 
 	if err := runKeys(ctx, db, fake, now.Add(40*time.Minute), cfg); err != nil {
@@ -125,7 +125,7 @@ func TestKeysStep(t *testing.T) {
 	}
 
 	for _, r := range rows {
-		if r.Kind != "basic" || !r.Active() || r.VLESS == "" {
+		if r.Kind != "unlim" || !r.Active() || r.VLESS == "" {
 			t.Fatalf("included key: %+v", r)
 		}
 	}

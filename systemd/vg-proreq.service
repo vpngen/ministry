@@ -1,0 +1,16 @@
+[Unit]
+Description=Poll the realms for PRO key requests spooled by the keydesks
+Wants=vg-proreq.timer
+
+[Service]
+Type=oneshot
+User=vg_head_vpnapi
+Group=vg_head_vpnapi
+# prokey -node needs OBFS_UUID, DB_URL and the partner knobs: the same files the dispatcher sources
+EnvironmentFile=-/etc/vgdept/ckvip.env
+EnvironmentFile=-/etc/vgdept/ckpro.env
+WorkingDirectory=/home/vg_head_vpnapi
+ExecStart=/opt/vg-head-vpnapi/proreq -s
+
+[Install]
+WantedBy=multi-user.target

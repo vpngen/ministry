@@ -122,6 +122,12 @@ contents:
     mode: 0005
     owner: root
     group: root
+- src: bin/proreq
+  dst: /opt/vg-head-vpnapi/proreq
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
 - src: bin/ckpro
   dst: /opt/vg-head-vpnapi/ckpro
   file_info:
@@ -337,6 +343,18 @@ contents:
     group: root
 - src: ministry/systemd/vg-ckpro.service
   dst: /etc/systemd/system/vg-ckpro.service
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: ministry/systemd/vg-proreq.service
+  dst: /etc/systemd/system/vg-proreq.service
+  file_info:
+    mode: 0644
+    owner: root
+    group: root
+- src: ministry/systemd/vg-proreq.timer
+  dst: /etc/systemd/system/vg-proreq.timer
   file_info:
     mode: 0644
     owner: root

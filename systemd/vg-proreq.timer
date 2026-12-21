@@ -1,0 +1,12 @@
+[Unit]
+Description=Poll PRO key requests every 10 seconds
+Requires=vg-proreq.service
+
+[Timer]
+Unit=vg-proreq.service
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

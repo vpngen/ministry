@@ -61,6 +61,7 @@ var (
 	ErrNoAdminAPI          = errors.New("billing admin API not configured (PRO_ADMIN_TOKEN unset)")
 	ErrNoBillingUser       = errors.New("no billing user for this Telegram id: reserve the brigade first")
 	ErrBillingUserMismatch = errors.New("the Telegram id belongs to another billing user than the brigade")
+	ErrNoTelegramID        = errors.New("the billing user has no Telegram id: the admin API creates goods by Telegram id or e-mail only")
 	ErrBadAnswer           = errors.New("partner answer has the wrong shape")
 	ErrPartner             = errors.New("partner error")
 	ErrBadConfig           = errors.New("bad partner config")
@@ -557,22 +558,23 @@ type IssuedGood struct {
 	Content      string // good_content: the key document (JSON in clear, see socketkey.DecodeJSON)
 }
 
-// LookupUser finds the billing user of a Telegram id through the admin API.
-// ErrNoBillingUser when there is none. The Telegram id is used for the call
-// only and does not end up anywhere else.
-func (c *Client) LookupUser(ctx context.Context, telegramID string) (*AdminUser, error) {
+// adminUserRow is one row of the billing admin's users lookup, as the API
+// prints it; see adminUsers.
+type adminUserRow struct {
+	DBID       int64  `json:"user_db_id"`
+	UserID     string `json:"user_id"`
+	TelegramID string `json:"user_telegram_id"`
+	Email      string `json:"user_email"`
+	Created    string `json:"user_creation_datetime"`
+}
+
+// adminUsers runs one users lookup of the billing admin API (GET /users?<query>).
+func (c *Client) adminUsers(ctx context.Context, query string) ([]adminUserRow, error) {
 	if c.cfg.IssueStyle() != IssueStyleAdmin {
 		return nil, ErrNoAdminAPI
 	}
 
-	telegramID = strings.TrimSpace(telegramID)
-	if telegramID == "" {
-		return nil, fmt.Errorf("%w: empty Telegram id", ErrBadConfig)
-	}
-
-	u := c.cfg.AdminURL + "/users?user_telegram_id=" + url.QueryEscape(telegramID)
-
-	status, payload, err := c.doMethod(ctx, http.MethodGet, u, c.cfg.AdminToken, nil)
+	status, payload, err := c.doMethod(ctx, http.MethodGet, c.cfg.AdminURL+"/users?"+query, c.cfg.AdminToken, nil)
 	if err != nil {
 		return nil, fmt.Errorf("users lookup: %w", err)
 	}
@@ -582,31 +584,72 @@ func (c *Client) LookupUser(ctx context.Context, telegramID string) (*AdminUser,
 	}
 
 	var r struct {
-		Total int `json:"total"`
-		Data  []struct {
-			DBID       int64  `json:"user_db_id"`
-			UserID     string `json:"user_id"`
-			TelegramID string `json:"user_telegram_id"`
-			Email      string `json:"user_email"`
-			Created    string `json:"user_creation_datetime"`
-		} `json:"data"`
+		Total int            `json:"total"`
+		Data  []adminUserRow `json:"data"`
 	}
 
 	if err := json.Unmarshal(payload, &r); err != nil {
 		return nil, fmt.Errorf("%w: users lookup: %w: %.200s", ErrBadAnswer, err, payload)
 	}
 
-	for _, d := range r.Data {
-		if d.TelegramID != telegramID {
+	return r.Data, nil
+}
+
+func (r adminUserRow) user() (*AdminUser, error) {
+	id, err := uuid.Parse(r.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: users lookup: user_id %q: %w", ErrBadAnswer, r.UserID, err)
+	}
+
+	return &AdminUser{DBID: r.DBID, UserID: id, TelegramID: r.TelegramID, Email: r.Email, Created: r.Created}, nil
+}
+
+// LookupUser finds the billing user of a Telegram id through the admin API.
+// ErrNoBillingUser when there is none. The Telegram id is used for the call
+// only and does not end up anywhere else.
+func (c *Client) LookupUser(ctx context.Context, telegramID string) (*AdminUser, error) {
+	telegramID = strings.TrimSpace(telegramID)
+	if telegramID == "" {
+		return nil, fmt.Errorf("%w: empty Telegram id", ErrBadConfig)
+	}
+
+	rows, err := c.adminUsers(ctx, "user_telegram_id="+url.QueryEscape(telegramID))
+	if err != nil {
+		return nil, err
+	}
+
+	for _, d := range rows {
+		if d.TelegramID == telegramID {
+			return d.user()
+		}
+	}
+
+	return nil, ErrNoBillingUser
+}
+
+// LookupUserByID finds the billing user by our user id (for a reserved brigade
+// the obfuscated brigade id): GET /users?user_id=<uuid>, confirmed to filter on
+// 2026-12-21. The answer carries the user's Telegram id, which IssueFor needs;
+// so a key can be created for a brigade by anyone who knows the brigade, not
+// only by the bot that knows the chat. ErrNoBillingUser when the partner lists
+// no such user (the brigade was never reserved).
+func (c *Client) LookupUserByID(ctx context.Context, userID uuid.UUID) (*AdminUser, error) {
+	if userID == uuid.Nil {
+		return nil, fmt.Errorf("%w: empty user id", ErrBadConfig)
+	}
+
+	rows, err := c.adminUsers(ctx, "user_id="+url.QueryEscape(userID.String()))
+	if err != nil {
+		return nil, err
+	}
+
+	for _, d := range rows {
+		id, err := uuid.Parse(d.UserID)
+		if err != nil || id != userID {
 			continue
 		}
 
-		id, err := uuid.Parse(d.UserID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: users lookup: user_id %q: %w", ErrBadAnswer, d.UserID, err)
-		}
-
-		return &AdminUser{DBID: d.DBID, UserID: id, TelegramID: d.TelegramID, Email: d.Email, Created: d.Created}, nil
+		return d.user()
 	}
 
 	return nil, ErrNoBillingUser

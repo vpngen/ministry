@@ -37,7 +37,17 @@ WHERE brigade_id = $1 AND event_name = $2 AND event_time > $3
 // run decides and acts; every outcome is an answer, only infrastructure
 // failures are 500.
 func run(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, cfg config, a args, now time.Time) answer {
-	id, answ := resolveBrigade(ctx, db, cfg, a)
+	var (
+		id   uuid.UUID
+		answ answer
+	)
+
+	if a.node {
+		id, answ = resolveNodeBrigade(ctx, db, cfg, a)
+	} else {
+		id, answ = resolveBrigade(ctx, db, cfg, a)
+	}
+
 	if answ.Code != 0 {
 		return answ
 	}
@@ -119,12 +129,29 @@ func extraKey(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, cfg conf
 			Message: "too many key requests, next one at " + until.Format(time.RFC3339)}
 	}
 
+	if a.node {
+		if until, ok := realmLimited(ctx, db, cfg, a.realm, now); ok {
+			return answer{Code: 429, Status: statusRateLimited, BrigadeID: out, Until: until.Format(time.RFC3339),
+				Message: "too many key requests from this node, next one at " + until.Format(time.RFC3339)}
+		}
+	}
+
 	// counted before the attempt: a failing partner must not grant unlimited retries
-	if err := prokeys.AddNamedAction(ctx, db, id, prokeys.ActionKeyRequested, fmt.Sprintf("extra %s key requested (request %s)", a.kind, a.request)); err != nil {
+	if err := prokeys.AddNamedAction(ctx, db, id, prokeys.ActionKeyRequested, requestInfo(a)); err != nil {
 		return answer{Code: 500, Status: statusError, BrigadeID: out, Message: err.Error()}
 	}
 
-	res, err := prokeys.IssueKeyFor(ctx, db, p, id, a.kind, a.request, a.tg)
+	var (
+		res *prokeys.Issued
+		err error
+	)
+
+	if a.node {
+		res, err = prokeys.IssueKeyForBrigade(ctx, db, p, id, a.kind, a.request)
+	} else {
+		res, err = prokeys.IssueKeyFor(ctx, db, p, id, a.kind, a.request, a.tg)
+	}
+
 	if err != nil {
 		return partnerFailure(err, out)
 	}
@@ -136,7 +163,7 @@ func extraKey(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, cfg conf
 // PRO_KEY_ISSUE_MINUTES, counted on the key_requested journal rows.
 func rateLimited(ctx context.Context, db *pgxpool.Pool, cfg config, id uuid.UUID, now time.Time) (time.Time, bool) {
 	var (
-		n          int
+		n           int
 		first, last pgtype.Timestamp
 	)
 

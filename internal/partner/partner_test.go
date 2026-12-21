@@ -100,7 +100,8 @@ func TestClient(t *testing.T) {
 
 			switch {
 			case r.URL.Path == "/api/users" && r.Method == http.MethodGet:
-				if r.URL.Query().Get("user_telegram_id") != "331826578" {
+				// the panel filters by Telegram id; user_id works too (probe 2026-12-21)
+				if q := r.URL.Query(); q.Get("user_telegram_id") != "331826578" && q.Get("user_id") != user.String() {
 					w.Write([]byte(`{"database":"vip","page":1,"limit":100,"total":0,"data":[]}`))
 
 					return
@@ -205,6 +206,15 @@ func TestClient(t *testing.T) {
 
 	if _, err := c.LookupUser(ctx, "1"); err != ErrNoBillingUser {
 		t.Fatalf("lookup of an unknown Telegram id: %v", err)
+	}
+
+	byID, err := c.LookupUserByID(ctx, user)
+	if err != nil || byID.TelegramID != "331826578" || byID.DBID != 23450 || byID.UserID != user {
+		t.Fatalf("lookup by user id: %+v %v", byID, err)
+	}
+
+	if _, err := c.LookupUserByID(ctx, uuid.New()); err != ErrNoBillingUser {
+		t.Fatalf("lookup of an unknown user id: %v", err)
 	}
 
 	issued, _, err := c.IssueFor(ctx, "331826578", "6483dac0-72a3-43b5-9e9b-85e55ed19bdb")

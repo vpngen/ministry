@@ -81,6 +81,26 @@ func (f *Fake) LookupUser(_ context.Context, telegramID string) (*partner.AdminU
 	return &u, nil
 }
 
+// LookupUserByID answers from Users by the user id; ErrNoBillingUser when none.
+func (f *Fake) LookupUserByID(_ context.Context, userID uuid.UUID) (*partner.AdminUser, error) {
+	if f.Cfg.IssueStyle() != partner.IssueStyleAdmin {
+		return nil, partner.ErrNoAdminAPI
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for _, u := range f.Users {
+		if u.UserID == userID {
+			found := u
+
+			return &found, nil
+		}
+	}
+
+	return nil, partner.ErrNoBillingUser
+}
+
 // IssueFor creates a good on the Telegram id's billing user and answers the
 // key document in clear, like the billing admin does (no good_id, not
 // idempotent: every call makes a new good).

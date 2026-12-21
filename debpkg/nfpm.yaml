@@ -201,6 +201,13 @@ contents:
     owner: root
     group: root
 
+- src: ministry/cmd/sshcmd/prokey_node.sh
+  dst: /opt/vg-head-vpnapi/prokey_node.sh
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
+
 - dst: /opt/vg-head-stats
   type: dir
   file_info:

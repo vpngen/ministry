@@ -353,7 +353,7 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 	local := fs.Bool("local", false, "with -revoke: mark the row only, do not call the partner")
 	reason := fs.String("reason", "", "note for a revoke")
 	request := fs.String("request", "", "with -issue: idempotency id sent to the partner (default: a new uuid)")
-	tg := fs.String("tg", "", "raw Telegram id of the brigadier: required by -issue and -included with the billing admin API, optional with -probe (binding check); used for the calls only")
+	tg := fs.String("tg", "", "raw Telegram id of the brigadier: optional with -issue / -included (without it the billing user is found by the brigade's user_id), optional with -probe (binding check); used for the calls only")
 	includedSet := fs.Bool("included", false, "issue the included set (PRO_INCLUDED_KEYS of PRO_INCLUDED_KIND) once, by hand for a brigade switched on with proon")
 
 	if err := fs.Parse(args); err != nil {
@@ -431,13 +431,16 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 			return fmt.Errorf("prokey -included needs the billing admin API (PRO_ADMIN_TOKEN): %w", errUsage)
 		}
 
-		if *tg == "" {
-			return fmt.Errorf("prokey -included needs -tg <telegram id>: %w", errUsage)
-		}
-
 		count, includedKind := includedKnobs()
 
-		rep, err := prokeys.IssueIncludedFor(ctx, db, client, id, *tg, includedKind, count)
+		var rep *prokeys.IncludedReport
+
+		if *tg == "" {
+			rep, err = prokeys.IssueIncludedForBrigade(ctx, db, client, id, includedKind, count)
+		} else {
+			rep, err = prokeys.IssueIncludedFor(ctx, db, client, id, *tg, includedKind, count)
+		}
+
 		if rep != nil {
 			fmt.Printf("%s (%s): included set %s: %d issued, %d already there\n", name, id, map[bool]string{true: "complete", false: "incomplete"}[rep.Complete], rep.Issued, rep.Had)
 		}
@@ -456,11 +459,14 @@ func cmdProKey(ctx context.Context, db *pgxpool.Pool, args []string) error {
 		}
 
 		if client.Config().IssueStyle() == partner.IssueStyleAdmin {
+			var out *prokeys.Issued
+
 			if *tg == "" {
-				return fmt.Errorf("prokey -issue needs -tg <telegram id> with the billing admin API: %w", errUsage)
+				out, err = prokeys.IssueKeyForBrigade(ctx, db, client, id, *kind, reqID)
+			} else {
+				out, err = prokeys.IssueKeyFor(ctx, db, client, id, *kind, reqID, *tg)
 			}
 
-			out, err := prokeys.IssueKeyFor(ctx, db, client, id, *kind, reqID, *tg)
 			if err != nil {
 				return err
 			}

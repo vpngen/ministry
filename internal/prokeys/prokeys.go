@@ -31,6 +31,7 @@ type Partner interface {
 	Revoke(ctx context.Context, goodID string) ([]byte, error)
 	Issue(ctx context.Context, userID uuid.UUID, productID, requestID string) ([]byte, error)
 	LookupUser(ctx context.Context, telegramID string) (*partner.AdminUser, error)
+	LookupUserByID(ctx context.Context, userID uuid.UUID) (*partner.AdminUser, error)
 	IssueFor(ctx context.Context, telegramID, productID string) (*partner.IssuedGood, []byte, error)
 }
 
@@ -437,17 +438,69 @@ type Issued struct {
 	Stored    bool           // the new good is already a row of brigadier_pro_keys (the sync saw it)
 }
 
-// IssueKeyFor creates one key through the billing admin API (Config.IssueStyle
-// admin), which is keyed by Telegram id: the raw id comes from the caller (the
-// bot knows it), is used for the two partner calls only and is kept nowhere;
-// the journal records the billing user_db_id instead. Gates, in order: the
-// request id must be new (the admin API is not idempotent), the per-brigade
-// cap, and the binding guard: the Telegram id's billing user must be the
-// brigade's own one (user_id = obfuscated brigade id), otherwise the good
-// would land on a user the keydesk never lists (ErrBillingUserMismatch,
-// nothing created). The answer carries the key but no good_id, so the row is
-// written by the goods sync that follows (Stored says whether it already did).
+// userResolver finds the brigade's billing user at the partner; the issue
+// paths differ only here: by the Telegram id the bot passes, or by the
+// brigade's own user id. Both make sure the user is the brigade's.
+type userResolver func(ctx context.Context, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error)
+
+func byTelegramID(telegramID string) userResolver {
+	return func(ctx context.Context, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error) {
+		user, err := p.LookupUser(ctx, telegramID)
+		if err != nil {
+			return nil, fmt.Errorf("billing user of brigade %s: %w", brigadeID, err)
+		}
+
+		if want := cfg.UserID(brigadeID); user.UserID != want {
+			return nil, fmt.Errorf("%w: brigade %s expects billing user %s, the Telegram id is on %s (db %d, since %s)",
+				partner.ErrBillingUserMismatch, brigadeID, want, user.UserID, user.DBID, user.Created)
+		}
+
+		return user, nil
+	}
+}
+
+// byBrigadeID needs no Telegram id from the caller: the admin API filters
+// users by user_id (probe of 2026-12-21), the Telegram id comes back in the
+// answer and is used for the create call only, never stored.
+func byBrigadeID() userResolver {
+	return func(ctx context.Context, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error) {
+		want := cfg.UserID(brigadeID)
+
+		user, err := p.LookupUserByID(ctx, want)
+		if err != nil {
+			return nil, fmt.Errorf("billing user of brigade %s: %w", brigadeID, err)
+		}
+
+		if user.UserID != want {
+			return nil, fmt.Errorf("%w: asked for %s, the partner answered %s (db %d)", partner.ErrBillingUserMismatch, want, user.UserID, user.DBID)
+		}
+
+		if strings.TrimSpace(user.TelegramID) == "" {
+			return nil, fmt.Errorf("%w: billing user %s (db %d)", partner.ErrNoTelegramID, want, user.DBID)
+		}
+
+		return user, nil
+	}
+}
+
+// IssueKeyFor creates one extra key through the billing admin API for the
+// brigade whose brigadier's Telegram id the bot passes (the id serves the
+// partner calls only and is written nowhere). Checks in order: product, admin
+// style, request id unused, the cap after a sync, the billing user is the
+// brigade's. The created key is decoded and stored at once; the good_id is
+// attached by the sync that follows.
 func IssueKeyFor(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, kind, requestID, telegramID string) (*Issued, error) {
+	return issueKey(ctx, db, p, brigadeID, kind, requestID, byTelegramID(telegramID))
+}
+
+// IssueKeyForBrigade is IssueKeyFor without a Telegram id: the billing user is
+// found by the brigade's own user id. For callers that know only the brigade:
+// proctl by hand, the keydesk node.
+func IssueKeyForBrigade(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, kind, requestID string) (*Issued, error) {
+	return issueKey(ctx, db, p, brigadeID, kind, requestID, byBrigadeID())
+}
+
+func issueKey(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, kind, requestID string, resolve userResolver) (*Issued, error) {
 	cfg := p.Config()
 
 	productID, err := cfg.ProductFor(kind)
@@ -481,17 +534,12 @@ func IssueKeyFor(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uui
 		return nil, fmt.Errorf("%w: brigade %s holds %d active keys, cap %d", ErrKeyLimit, brigadeID, n, cfg.MaxActiveKeys)
 	}
 
-	user, err := p.LookupUser(ctx, telegramID)
+	user, err := resolve(ctx, p, cfg, brigadeID)
 	if err != nil {
-		return nil, fmt.Errorf("billing user of brigade %s: %w", brigadeID, err)
+		return nil, err
 	}
 
-	if want := cfg.UserID(brigadeID); user.UserID != want {
-		return nil, fmt.Errorf("%w: brigade %s expects billing user %s, the Telegram id is on %s (db %d, since %s)",
-			partner.ErrBillingUserMismatch, brigadeID, want, user.UserID, user.DBID, user.Created)
-	}
-
-	good, _, err := p.IssueFor(ctx, telegramID, productID)
+	good, _, err := p.IssueFor(ctx, user.TelegramID, productID)
 	if err != nil {
 		return nil, fmt.Errorf("issue %s (product %s) for brigade %s: %w", kind, productID, brigadeID, err)
 	}
@@ -554,6 +602,16 @@ type IncludedReport struct {
 // counts as "had"). A partner refusal returns the error with the partial
 // report; the mark is written only when the set is complete.
 func IssueIncludedFor(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, telegramID, kind string, count int) (*IncludedReport, error) {
+	return issueIncluded(ctx, db, p, brigadeID, kind, count, byTelegramID(telegramID))
+}
+
+// IssueIncludedForBrigade is IssueIncludedFor without a Telegram id (see
+// IssueKeyForBrigade): for brigades switched on by hand with proon.
+func IssueIncludedForBrigade(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, kind string, count int) (*IncludedReport, error) {
+	return issueIncluded(ctx, db, p, brigadeID, kind, count, byBrigadeID())
+}
+
+func issueIncluded(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID, kind string, count int, resolve userResolver) (*IncludedReport, error) {
 	rep := &IncludedReport{}
 
 	var one int
@@ -582,7 +640,7 @@ func IssueIncludedFor(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeI
 	rep.Had = activeCount(before.Rows)
 
 	for i := rep.Had; i < count; i++ {
-		_, err := IssueKeyFor(ctx, db, p, brigadeID, kind, fmt.Sprintf("%s-included-%d", brigadeID, i), telegramID)
+		_, err := issueKey(ctx, db, p, brigadeID, kind, fmt.Sprintf("%s-included-%d", brigadeID, i), resolve)
 
 		switch {
 		case errors.Is(err, ErrDuplicateRequest):

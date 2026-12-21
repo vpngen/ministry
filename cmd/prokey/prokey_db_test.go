@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -200,4 +201,129 @@ func contains(s, sub string) bool {
 
 		return false
 	})()
+}
+
+// testRealm: a realm row (a control node) to bind brigades and node keys to.
+func testRealm(t *testing.T, db *pgxpool.Pool) uuid.UUID {
+	t.Helper()
+
+	ctx := context.Background()
+	id := uuid.New()
+
+	if _, err := db.Exec(ctx, "INSERT INTO head.realms (realm_id, realm_name, control_ip, is_active) VALUES ($1, $2, $3, true)",
+		id, "test-"+id.String()[:8], fmt.Sprintf("10.255.%d.%d", id[0], id[1])); err != nil {
+		t.Fatalf("realm fixture: %s", err)
+	}
+
+	t.Cleanup(func() { db.Exec(ctx, "DELETE FROM head.realms WHERE realm_id = $1", id) })
+
+	return id
+}
+
+// placeBrigade: the brigade lives in the realm (its featured row, patch 006).
+func placeBrigade(t *testing.T, db *pgxpool.Pool, brigade, realm uuid.UUID) {
+	t.Helper()
+
+	ctx := context.Background()
+
+	if _, err := db.Exec(ctx, "INSERT INTO head.brigadier_realms (brigade_id, realm_id, draft, featured) VALUES ($1, $2, false, true)", brigade, realm); err != nil {
+		t.Fatalf("realm placement fixture: %s", err)
+	}
+
+	t.Cleanup(func() { db.Exec(ctx, "DELETE FROM head.brigadier_realms WHERE brigade_id = $1", brigade) })
+}
+
+func journalOf(t *testing.T, db *pgxpool.Pool, ids ...uuid.UUID) string {
+	t.Helper()
+
+	rows, err := db.Query(context.Background(), "SELECT event_name || ': ' || event_info FROM head.brigadier_pro_actions WHERE brigade_id = ANY($1)", ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+
+	var log string
+
+	for rows.Next() {
+		var s string
+
+		rows.Scan(&s)
+		log += s + "\n"
+	}
+
+	return log
+}
+
+// Node mode: identity is the realm of the key, extra keys only, the billing
+// user is found by the brigade's user id, one more limit per node.
+func TestProkeyNode(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	f := prokeystest.New(basic, unlim).AdminStyle()
+	cfg := config{obfsUUID: f.Cfg.ObfsUUID, included: 3, includedKind: partner.KindUnlim, issueEvery: 10 * time.Minute, issuesPerDay: 5, realmPerHour: 2}
+
+	realm, other := testRealm(t, db), testRealm(t, db)
+	paid := proBrigade(t, db, "paid", 24537000000011)
+	trial := proBrigade(t, db, "trial", 24537000000012)
+	placeBrigade(t, db, paid, realm)
+	placeBrigade(t, db, trial, realm)
+
+	f.Users["2001"] = partner.AdminUser{DBID: 11, UserID: f.Cfg.UserID(paid), TelegramID: "2001"}
+	f.Users["2002"] = partner.AdminUser{DBID: 12, UserID: f.Cfg.UserID(trial), TelegramID: "2002"}
+
+	base := args{node: true, realm: realm, bid: paid, kind: partner.KindBasic, request: "n-1"}
+
+	// another node's key: refused before anything else is read
+	a := base
+	a.realm = other
+
+	if answ := run(ctx, db, f, cfg, a, now); answ.Code != 403 || answ.Status != statusNotOwner || len(f.Issued) != 0 {
+		t.Fatalf("foreign node: %+v", answ)
+	}
+
+	// a brigade the registry does not place anywhere
+	a = base
+	a.bid = uuid.New()
+
+	if answ := run(ctx, db, f, cfg, a, now); answ.Code != 404 || answ.Status != statusNotFound {
+		t.Fatalf("unknown brigade: %+v", answ)
+	}
+
+	// the node's own paid brigade: created; the Telegram id came from the partner, not from the node
+	if answ := run(ctx, db, f, cfg, base, now); answ.Code != 200 || answ.Status != statusIssued || !answ.Stored || answ.Active != 1 || answ.Kind != partner.KindBasic {
+		t.Fatalf("extra key from node: %+v", answ)
+	}
+
+	if len(f.Issued) != 1 || f.Issued[0] != "2001|"+basic {
+		t.Fatalf("partner calls: %v", f.Issued)
+	}
+
+	// a trial brigade on the same node: extras refused
+	a = base
+	a.bid, a.request = trial, "n-2"
+
+	if answ := run(ctx, db, f, cfg, a, now); answ.Code != 409 || answ.Status != statusNotPaid {
+		t.Fatalf("trial from node: %+v", answ)
+	}
+
+	// the node limit counts every brigade of the realm: 2 per hour here
+	a = base
+	a.request = "n-3"
+
+	if answ := run(ctx, db, f, cfg, a, now.Add(11*time.Minute)); answ.Code != 200 {
+		t.Fatalf("second key: %+v", answ)
+	}
+
+	a.request = "n-4"
+
+	if answ := run(ctx, db, f, cfg, a, now.Add(22*time.Minute)); answ.Code != 429 || answ.Status != statusRateLimited || !contains(answ.Message, "node") || len(f.Issued) != 2 {
+		t.Fatalf("node limit: %+v %v", answ, f.Issued)
+	}
+
+	// the journal names the node and never the Telegram id
+	log := journalOf(t, db, paid, trial)
+	if !contains(log, "extra basic key requested from node "+realm.String()+" (request n-1)") || contains(log, "user 2001") || contains(log, "telegram 2001") {
+		t.Errorf("journal: %s", log)
+	}
 }

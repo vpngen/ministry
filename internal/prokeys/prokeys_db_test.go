@@ -341,3 +341,50 @@ func TestIssueKeyFor(t *testing.T) {
 		t.Errorf("journal: %s", log)
 	}
 }
+
+// The same without a Telegram id: the billing user is found by the brigade's
+// user id, the Telegram id from the answer serves the create call only.
+func TestIssueKeyForBrigade(t *testing.T) {
+	db, id := testDB(t)
+	ctx := context.Background()
+	f := prokeystest.New(basic, unlim).AdminStyle()
+	user := f.Cfg.UserID(id)
+
+	// never reserved: nothing created
+	if _, err := IssueKeyForBrigade(ctx, db, f, id, partner.KindBasic, "b-0"); !errors.Is(err, partner.ErrNoBillingUser) || len(f.Issued) != 0 {
+		t.Fatalf("no billing user: %v %v", err, f.Issued)
+	}
+
+	// an e-mail-only billing user: the admin API has nothing to create by
+	f.Users["mail"] = partner.AdminUser{DBID: 23460, UserID: user, Email: "x@example.com"}
+
+	if _, err := IssueKeyForBrigade(ctx, db, f, id, partner.KindBasic, "b-1"); !errors.Is(err, partner.ErrNoTelegramID) || len(f.Issued) != 0 {
+		t.Fatalf("no telegram id: %v %v", err, f.Issued)
+	}
+
+	delete(f.Users, "mail")
+	f.Users["333"] = partner.AdminUser{DBID: 23461, UserID: user, TelegramID: "333"}
+
+	out, err := IssueKeyForBrigade(ctx, db, f, id, partner.KindUnlim, "b-2")
+	if err != nil || out.Key == nil || out.UserDB != 23461 || !out.Stored || out.Report == nil || out.Report.Added != 1 {
+		t.Fatalf("issue for brigade: %+v %v", out, err)
+	}
+
+	if len(f.Issued) != 1 || f.Issued[0] != "333|"+unlim {
+		t.Fatalf("partner calls: %v", f.Issued)
+	}
+
+	// the included set the same way: one key is there, two more, once
+	rep, err := IssueIncludedForBrigade(ctx, db, f, id, partner.KindUnlim, 3)
+	if err != nil || !rep.Complete || rep.Issued != 2 || rep.Had != 1 {
+		t.Fatalf("included: %+v %v", rep, err)
+	}
+
+	if rep, err := IssueIncludedForBrigade(ctx, db, f, id, partner.KindUnlim, 3); err != nil || !rep.Before || len(f.Issued) != 3 {
+		t.Fatalf("included twice: %+v %v %v", rep, err, f.Issued)
+	}
+
+	if log := actions(t, db, id); strings.Contains(log, "333") && strings.Contains(log, "telegram") {
+		t.Errorf("journal must not carry the Telegram id: %s", log)
+	}
+}

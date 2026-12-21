@@ -17,6 +17,19 @@
 // (internal/partner, PRO_ADMIN_TOKEN) by the raw Telegram id the bot passes;
 // that id is used for the partner calls only and is kept nowhere. The ministry
 // key never leaves the host. Contract: embassy-tgbot/context/PRO_STATE_TRIAL.md 8.8.
+//
+// Node mode (keydesk nodes, behind the forced command cmd/sshcmd/prokey_node.sh):
+//
+//	prokey -node -realm <realm id> -j   < {"brigade_id":"<brigade id>","kind":"basic|unlim","request_id":"<id>"}
+//
+// No chat identity: the brigade must live in the realm bound to the node's SSH
+// key (the forced command's argument), extra keys only (state paid), the same
+// per-brigade limits plus PRO_KEY_REALM_PER_HOUR for all brigades of the node
+// together; the billing user is found by the brigade's own user id
+// (prokeys.IssueKeyForBrigade), so no Telegram id travels. The brigade id is
+// the real one (the node helper takes it from the brigade's unix user), the
+// answer prints it obfuscated as everywhere. Nothing the node sends is ever
+// interpreted by a shell. Contract: PRO_STATE_TRIAL.md 10.
 package main
 
 import (
@@ -44,26 +57,27 @@ const (
 	defaultIncludedKeys = 3  // PRO_INCLUDED_KEYS, decision 24
 	defaultIssueMinutes = 10 // PRO_KEY_ISSUE_MINUTES: one extra-key request per brigade per this interval
 	defaultIssuesPerDay = 5  // PRO_KEY_ISSUES_PER_DAY: extra-key requests per brigade per 24 h
+	defaultRealmPerHour = 30 // PRO_KEY_REALM_PER_HOUR: node mode, extra-key requests of all brigades of one node per hour (0 = off)
 	defaultLogTag       = "prokey"
 )
 
 // Statuses of the answer (code in the comment).
 const (
-	statusIssued          = "issued"           // 200: an extra key was created
-	statusIncluded        = "included"         // 200: the included set is complete (issued may be 0)
-	statusBadArgs         = "bad_args"         // 400
-	statusNotOwner        = "not_owner"        // 403: the chat does not own the brigade / has no PRO brigade
-	statusNotFound        = "not_found"        // 404: no PRO row
-	statusNotPaid         = "not_paid"         // 409: extra keys need state paid; included needs trial or paid
+	statusIssued          = "issued"            // 200: an extra key was created
+	statusIncluded        = "included"          // 200: the included set is complete (issued may be 0)
+	statusBadArgs         = "bad_args"          // 400
+	statusNotOwner        = "not_owner"         // 403: the chat does not own the brigade / has no PRO brigade
+	statusNotFound        = "not_found"         // 404: no PRO row
+	statusNotPaid         = "not_paid"          // 409: extra keys need state paid; included needs trial or paid
 	statusDuplicate       = "duplicate_request" // 409: the request id was used before
-	statusDeleted         = "deleted"          // 410
-	statusNoBillingUser   = "no_billing_user"  // 422: reserve the brigade first
-	statusBillingMismatch = "billing_mismatch" // 422: the Telegram id belongs to another billing user
-	statusCapReached      = "cap_reached"      // 423
-	statusRateLimited     = "rate_limited"     // 429, until says when
-	statusPartnerError    = "partner_error"    // 502
-	statusPartnerOff      = "partner_off"      // 503: PRO_ADMIN_TOKEN / products not configured
-	statusError           = "error"            // 500
+	statusDeleted         = "deleted"           // 410
+	statusNoBillingUser   = "no_billing_user"   // 422: reserve the brigade first
+	statusBillingMismatch = "billing_mismatch"  // 422: the Telegram id belongs to another billing user
+	statusCapReached      = "cap_reached"       // 423
+	statusRateLimited     = "rate_limited"      // 429, until says when
+	statusPartnerError    = "partner_error"     // 502
+	statusPartnerOff      = "partner_off"       // 503: PRO_ADMIN_TOKEN / products not configured
+	statusError           = "error"             // 500
 )
 
 var (
@@ -104,6 +118,8 @@ type args struct {
 	request  string
 	chunked  bool
 	jout     bool
+	node     bool      // node mode: no chat, realm-bound
+	realm    uuid.UUID // node mode: the realm of the calling node's SSH key
 }
 
 type config struct {
@@ -113,6 +129,7 @@ type config struct {
 	includedKind string // PRO_INCLUDED_KIND: unlim (default, Nataliia 2026-12-19: "все анлим") | basic
 	issueEvery   time.Duration
 	issuesPerDay int
+	realmPerHour int // node mode only
 }
 
 func main() {
@@ -120,7 +137,15 @@ func main() {
 
 	a, err := parseArgs()
 	if err != nil {
-		log.Fatalf("%s: Can't parse args: %s\n", LogTag, err)
+		if !a.node {
+			log.Fatalf("%s: Can't parse args: %s\n", LogTag, err)
+		}
+
+		// a node gets an answer it can show, not a dead connection
+		writeAnswer(os.Stdout, a.jout, answer{Code: 400, Status: statusBadArgs, Message: "bad request: " + err.Error()})
+		log.Printf("%s: node %s: 400 %s: %s\n", LogTag, a.realm, statusBadArgs, err)
+
+		return
 	}
 
 	switch a.chunked {
@@ -165,7 +190,12 @@ func main() {
 		answ = run(ctx, db, p, cfg, a, time.Now().UTC())
 	}
 
-	log.Printf("%s: chat %d brigade %s: %d %s %s\n", LogTag, a.tgid, answ.BrigadeID, answ.Code, answ.Status, answ.Message)
+	who := fmt.Sprintf("chat %d", a.tgid)
+	if a.node {
+		who = "node " + a.realm.String()
+	}
+
+	log.Printf("%s: %s brigade %s: %d %s %s\n", LogTag, who, answ.BrigadeID, answ.Code, answ.Status, answ.Message)
 
 	writeAnswer(w, a.jout, answ)
 }
@@ -179,9 +209,36 @@ func parseArgs() (args, error) {
 	included := flag.Bool("included", false, "issue the included set once (trial or paid) instead of an extra key")
 	kind := flag.String("kind", partner.KindBasic, "basic | unlim (extra key)")
 	request := flag.String("request", "", "idempotency id of an extra-key request (default: a new uuid)")
+	node := flag.Bool("node", false, "node mode: the request comes as JSON on stdin, no chat flags")
+	realm := flag.String("realm", "", "node mode: realm id (uuid) bound to the calling node's SSH key")
 	flag.Parse()
 
-	if flag.NArg() != 0 || *tgid == 0 {
+	if flag.NArg() != 0 {
+		return args{}, fmt.Errorf("args: %w", errInvalidArgs)
+	}
+
+	if *node {
+		a := args{node: true, chunked: *chunked, jout: *jsonOut}
+
+		r, err := uuid.Parse(strings.TrimSpace(*realm))
+		if err != nil || r == uuid.Nil {
+			return a, fmt.Errorf("realm: %w", errInvalidArgs)
+		}
+
+		a.realm = r
+
+		if *tgid != 0 || strings.TrimSpace(*tg) != "" || strings.TrimSpace(*bid) != "" || *included {
+			return a, fmt.Errorf("node mode takes no chat flags: %w", errInvalidArgs)
+		}
+
+		if err := readNodeRequest(os.Stdin, &a); err != nil {
+			return a, err
+		}
+
+		return a, nil
+	}
+
+	if *tgid == 0 {
 		return args{}, fmt.Errorf("args: %w", errInvalidArgs)
 	}
 
@@ -219,7 +276,7 @@ func parseArgs() (args, error) {
 
 func readConfigs() (config, error) {
 	cfg := config{dbURL: os.Getenv("DB_URL"), included: defaultIncludedKeys, includedKind: partner.KindUnlim,
-		issueEvery: defaultIssueMinutes * time.Minute, issuesPerDay: defaultIssuesPerDay}
+		issueEvery: defaultIssueMinutes * time.Minute, issuesPerDay: defaultIssuesPerDay, realmPerHour: defaultRealmPerHour}
 	if cfg.dbURL == "" {
 		cfg.dbURL = defaultDatabaseURL
 	}
@@ -238,6 +295,7 @@ func readConfigs() (config, error) {
 	}{
 		{"PRO_INCLUDED_KEYS", &cfg.included, 0},
 		{"PRO_KEY_ISSUES_PER_DAY", &cfg.issuesPerDay, 1},
+		{"PRO_KEY_REALM_PER_HOUR", &cfg.realmPerHour, 0},
 	} {
 		v := strings.TrimSpace(os.Getenv(k.name))
 		if v == "" {

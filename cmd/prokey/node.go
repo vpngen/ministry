@@ -42,9 +42,20 @@ WHERE r.realm_id = $1 AND a.event_name = $2 AND a.event_time > $3
 // nodeRequest is what the node sends on stdin.
 type nodeRequest struct {
 	BrigadeID string `json:"brigade_id"`           // the brigade id itself (not obfuscated: the node helper derives it from the brigade's unix user)
-	Kind      string `json:"kind"`                 // basic | unlim
+	Kind      string `json:"kind,omitempty"`       // basic | unlim (issue)
 	RequestID string `json:"request_id,omitempty"` // idempotency id; default: a new uuid
+	Action    string `json:"action,omitempty"`     // issue (default) | revoke
+	GoodID    string `json:"good_id,omitempty"`    // revoke: the partner good to switch off
 }
+
+// Actions a node may ask for (decision 39: the brigadier's own switch-off).
+const (
+	actionIssue  = "issue"
+	actionRevoke = "revoke"
+)
+
+// goodIDRe: a partner good id as the node names it.
+var goodIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,60}$`)
 
 // requestIDRe: what a request id may look like (it ends up in the journal and in the partner's request id).
 var requestIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -65,10 +76,31 @@ func readNodeRequest(r io.Reader, a *args) error {
 		return fmt.Errorf("brigade_id: %w", errInvalidArgs)
 	}
 
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
-	if kind != partner.KindBasic && kind != partner.KindUnlim {
-		return fmt.Errorf("kind %q: %w", req.Kind, errInvalidArgs)
+
+	switch action {
+	case "", actionIssue:
+		action = actionIssue
+
+		if kind != partner.KindBasic && kind != partner.KindUnlim {
+			return fmt.Errorf("kind %q: %w", req.Kind, errInvalidArgs)
+		}
+	case actionRevoke:
+		// decision 39: the brigadier switches one of the brigade's keys off
+		// from the keydesk; the good id names it, the kind is not needed
+		good := strings.TrimSpace(req.GoodID)
+		if good == "" || !goodIDRe.MatchString(good) {
+			return fmt.Errorf("good_id: %w", errInvalidArgs)
+		}
+
+		a.goodID = good
+	default:
+		return fmt.Errorf("action %q: %w", req.Action, errInvalidArgs)
 	}
+
+	a.action = action
 
 	request := strings.TrimSpace(req.RequestID)
 

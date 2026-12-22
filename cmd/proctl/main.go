@@ -40,6 +40,7 @@ import (
 	"github.com/vpngen/ministry/internal/pgsql"
 	"github.com/vpngen/ministry/internal/procards"
 	"github.com/vpngen/ministry/internal/prokeys"
+	"github.com/vpngen/ministry/internal/prostate"
 	"github.com/vpngen/ministry/internal/socketkey"
 )
 
@@ -82,6 +83,8 @@ func main() {
 		runErr = cmdProState(ctx, db, os.Args[2:])
 	case "card":
 		runErr = cmdCard(ctx, db, os.Args[2:])
+	case "invoice":
+		runErr = cmdInvoice(ctx, db, os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -113,7 +116,10 @@ func usage() {
   proctl card     -stats
   proctl card     -list [-status free|given|disabled] [-limit n] [-full]
   proctl card     -give -id <uuid|base32>
-  proctl card     -disable <card_id> [-note <text>]`)
+  proctl card     -disable <card_id> [-note <text>]
+  proctl invoice  -id <uuid|base32>
+  proctl invoice  -paid <invoice_id> [-amount <cents>] [-ref <text>] [-note <text>]
+  proctl invoice  -void <invoice_id> [-note <text>]`)
 }
 
 // parseBrigadeID accepts the uuid or the base32 form used on nodes and realms.
@@ -259,14 +265,6 @@ func cmdProOn(ctx context.Context, db *pgxpool.Pool, args []string) error {
 	}
 	defer tx.Rollback(ctx)
 
-	if _, err := tx.Exec(ctx, sqlProOn, id, until, *reason); err != nil {
-		return fmt.Errorf("proon: %w", err)
-	}
-
-	if _, err := tx.Exec(ctx, sqlEndClaims, id); err != nil {
-		return fmt.Errorf("end claims: %w", err)
-	}
-
 	info := "proctl proon"
 	if until.Valid {
 		info += " until " + until.Time.Format(time.RFC3339)
@@ -274,8 +272,9 @@ func cmdProOn(ctx context.Context, db *pgxpool.Pool, args []string) error {
 		info += " open-ended"
 	}
 
-	if _, err := tx.Exec(ctx, sqlAddAction, id, "paid", info+": "+*reason); err != nil {
-		return fmt.Errorf("add action: %w", err)
+	// the same switch ckpro makes from the billing feed (internal/prostate)
+	if _, err := prostate.SetPaid(ctx, tx, id, until, *reason, info+": "+*reason); err != nil {
+		return fmt.Errorf("proon: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

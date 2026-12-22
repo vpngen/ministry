@@ -70,6 +70,7 @@ func TestClient(t *testing.T) {
 	brigade := uuid.MustParse("4b4e21c4-1111-4222-8333-444455556666")
 
 	cfg := Config{ProductBasic: []string{"6483dac0-72a3-43b5-9e9b-85e55ed19bdb"}, ProductUnlim: []string{"fb920f9a-c967-42dd-a452-7d7f568b4eea"}}
+	cfg.ProductSub = DefaultProductSub // ConfigFromEnv fills this default; a literal config must set it
 	cfg.ObfsUUID = MaskObfs(obfs)
 	cfg.KeyFile = writeTestKey(t)
 	cfg.Issuer = defaultIssuer
@@ -135,6 +136,18 @@ func TestClient(t *testing.T) {
 
 		switch r.URL.Path {
 		case "/":
+			// the ministry token (sub list_keys) selects the whole paid-users feed
+			if claims["iss"] == "ministry" && claims["sub"] == ministrySubject {
+				json.NewEncoder(w).Encode(map[string]any{"result": "success", "data": []map[string]any{
+					{"user_id": user.String(), "good_id": "sub1", "good_expiry_datetime": "2027-01-21T10:00:00Z",
+						"product_id": "C510EC38-AC7E-4557-86D7-616FC2630327", "product_provider": "Gatepay", "product_price": "20", "product_currency": "EUR"},
+					{"user_id": user.String(), "good_id": "g1", "good_expiry_datetime": "2027-01-06T23:40:11Z", "product_id": "6483dac0-72a3-43b5-9e9b-85e55ed19bdb", "product_provider": "Debit"},
+					{"user_id": uuid.New().String(), "good_id": "vip1", "good_expiry_datetime": "2027-02-01T00:00:00Z", "product_id": "fafe1be0-79c8-4c1c-8351-a4c3947e5e50", "product_provider": "Tribute"},
+				}})
+
+				return
+			}
+
 			if claims["iss"] != "keydesk" || claims["sub"] != user.String() || claims["vip"] != true {
 				t.Errorf("goods token claims: %v", claims)
 			}
@@ -240,6 +253,16 @@ func TestClient(t *testing.T) {
 		t.Fatalf("goods: %+v", goods)
 	}
 
+	// the feed: everyone's goods, the subscription recognised whatever its case
+	feed, _, err := c.Feed(ctx)
+	if err != nil || len(feed) != 3 || feed[0].GoodID != "sub1" || feed[0].UserID != user || feed[0].Price != "20" {
+		t.Fatalf("feed: %+v %v", feed, err)
+	}
+
+	if !cfg.IsSubscription(feed[0].ProductID) || cfg.IsSubscription(feed[1].ProductID) || cfg.IsSubscription(feed[2].ProductID) {
+		t.Fatalf("subscription products: %+v", cfg.ProductSub)
+	}
+
 	if kind, ok := cfg.KindOf(goods[0].ProductID); !ok || kind != KindBasic {
 		t.Fatalf("kind: %s %v", kind, ok)
 	}
@@ -278,6 +301,19 @@ func TestConfigFromEnvDisabled(t *testing.T) {
 	if err != nil || cfg.Enabled() || cfg.KeyListURL != "https://"+defaultEndpoint {
 		t.Fatalf("disabled config: %+v %v", cfg, err)
 	}
+
+	// the subscription products default to the four known ids and can be overridden
+	if len(cfg.ProductSub) != 4 || !cfg.IsSubscription("F7D125AC-2D89-4AF8-B094-11D819CFECF4") {
+		t.Fatalf("default subscription products: %v", cfg.ProductSub)
+	}
+
+	t.Setenv("PRO_PRODUCT_SUB", "aaaa, BBBB")
+
+	if cfg2, err := ConfigFromEnv(); err != nil || len(cfg2.ProductSub) != 2 || !cfg2.IsSubscription("bbbb") || cfg2.IsSubscription("c510ec38-ac7e-4557-86d7-616fc2630327") {
+		t.Fatalf("PRO_PRODUCT_SUB override: %v %v", cfg2.ProductSub, err)
+	}
+
+	t.Setenv("PRO_PRODUCT_SUB", "")
 
 	t.Setenv("PRO_PRODUCT_BASIC", " A, b ")
 	t.Setenv("OBFS_UUID", "not-a-uuid")

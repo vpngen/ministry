@@ -153,7 +153,6 @@ func TestKeysStep(t *testing.T) {
 	}
 }
 
-
 // TestKeysRevokeDelay: the keys of an ended brigade survive the delay (the
 // days to pay) and go when it has passed; a brigade that is paid again keeps them.
 func TestKeysRevokeDelay(t *testing.T) {
@@ -200,5 +199,44 @@ func TestKeysRevokeDelay(t *testing.T) {
 
 	if len(fake.Revoked) != 1 || fake.Revoked[0] != "k1" {
 		t.Fatalf("revoked after the delay: %v", fake.Revoked)
+	}
+}
+
+// TestKeysRevokeTrialAtOnce: a trial that ended unpaid loses its keys on the
+// next run, the days-to-pay delay is for paid periods only (decision 39).
+func TestKeysRevokeTrialAtOnce(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	f := newFixture(t, db)
+	now := time.Now().UTC()
+	until := now.Add(10 * 24 * time.Hour)
+
+	ended := f.proBrigade(t, db, "trial", nil, &until)
+
+	fake := prokeystest.New(testBasic, testUnlim)
+	fake.Cfg.IssueURL = ""
+	fake.Set(fake.Cfg.UserID(ended), fake.Good(fake.Cfg.UserID(ended), "t1", testUnlim, prokeystest.Content("VPN_t1", "t1.example")))
+
+	cfg := config{keysSyncEvery: 10 * time.Minute, partnerMax: 20, includedKeys: 3, silent: true, keysRevokeDelay: 5 * 24 * time.Hour}
+
+	if err := runKeys(ctx, db, fake, now, cfg); err != nil {
+		t.Fatalf("run 1: %s", err)
+	}
+
+	// the trial ends unpaid: what expireTrials writes
+	if _, err := db.Exec(ctx, "UPDATE head.brigadier_pro SET state = 'expired', reason = 'trial ended' WHERE brigade_id = $1", ended); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.Exec(ctx, "INSERT INTO head.brigadier_pro_actions (brigade_id, event_time, event_name, event_info) VALUES ($1, $2, 'end', 'trial ended')", ended, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runKeys(ctx, db, fake, now.Add(time.Minute), cfg); err != nil {
+		t.Fatalf("run after the end: %s", err)
+	}
+
+	if len(fake.Revoked) != 1 || fake.Revoked[0] != "t1" {
+		t.Fatalf("trial keys must go at once: %v", fake.Revoked)
 	}
 }

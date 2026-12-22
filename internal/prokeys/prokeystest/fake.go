@@ -22,6 +22,7 @@ type Fake struct {
 
 	Cfg       partner.Config
 	Lists     map[uuid.UUID][]partner.Good // per partner user id
+	FeedExtra []partner.Good               // goods of users we do not list (the feed shows everyone)
 	Users     map[string]partner.AdminUser // per Telegram id
 	Revoked   []string
 	Issued    []string // "<user>|<product>|<request>" (api style) or "<telegram>|<product>" (admin style)
@@ -48,6 +49,23 @@ func (f *Fake) AdminStyle() *Fake {
 }
 
 func (f *Fake) Config() partner.Config { return f.Cfg }
+
+// Feed is every good of every user, as the partner's paid-users feed lists them.
+func (f *Fake) Feed(_ context.Context) ([]partner.Good, []byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var out []partner.Good
+
+	for user, list := range f.Lists {
+		for _, g := range list {
+			g.UserID = user
+			out = append(out, g)
+		}
+	}
+
+	return append(out, f.FeedExtra...), nil, nil
+}
 
 // Doc builds the key document (JSON in clear) with the given name and host.
 func Doc(name, host string) string {

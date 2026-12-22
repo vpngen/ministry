@@ -11,15 +11,16 @@ import (
 	"time"
 
 	"github.com/vpngen/ministry/internal/partner"
+	"github.com/vpngen/ministry/internal/proledger"
 	sshVng "github.com/vpngen/ministry/internal/ssh"
 )
 
 const (
-	defaultDatabaseURL   = "postgresql:///vgdept"
-	sshkeyRemoteUsername = "_valera_" // realm dispatcher user, as in ckvip
-	sshkeyDefaultPath    = "/etc/vgdept"
-	defaultGraceDays     = 7 // PRO_STATE_TRIAL.md row 32: one week after paid_until
-	defaultKeysRevokeDelayDays = 5 // Yusup 2026-12-19: days to pay after PRO ended before the socket keys go
+	defaultDatabaseURL         = "postgresql:///vgdept"
+	sshkeyRemoteUsername       = "_valera_" // realm dispatcher user, as in ckvip
+	sshkeyDefaultPath          = "/etc/vgdept"
+	defaultGraceDays           = 7 // PRO_STATE_TRIAL.md row 32: one week after paid_until
+	defaultKeysRevokeDelayDays = 5 // Yusup 2026-12-19: days to pay after a PAID PRO ended before the socket keys go; an unpaid trial loses them at once (decision 39)
 
 	defaultKeysSyncMinutes = 10 // PRO_KEYS_SYNC_MINUTES: how often a PRO brigade's goods list is pulled
 	defaultPartnerMaxCalls = 20 // PRO_PARTNER_MAX_CALLS: brigades touched per run and step
@@ -38,15 +39,19 @@ type config struct {
 	silent         bool
 	graceDays      int
 
-	partner       partner.Config // off unless PRO_PRODUCT_* is set
-	keysSyncEvery time.Duration
-	partnerMax    int
-	includedKeys  int
-	includedKind  string // PRO_INCLUDED_KIND: unlim (default, Nataliia 2026-12-19) | basic
+	partner         partner.Config // off unless PRO_PRODUCT_* is set
+	keysSyncEvery   time.Duration
+	partnerMax      int
+	includedKeys    int
+	includedKind    string        // PRO_INCLUDED_KIND: unlim (default, Nataliia 2026-12-19) | basic
 	keysRevokeDelay time.Duration // PRO_KEYS_REVOKE_DELAY_DAYS: keys of an ended brigade are revoked this long after the end (days to pay)
 
-	cardsPerRun   int // cards.go
+	billing       bool // PRO_BILLING: feed -> paid (billing.go); default on when the partner is configured
+	cardsPerRun   int  // cards.go
 	cardsLowWater int
+
+	invoices bool             // PRO_INVOICES: off disables the ledger step and the billing hooks (invoices.go)
+	prices   proledger.Prices // PRO_SUBSCRIPTION_CENTS and friends, the keydesk's knobs
 }
 
 func parseArgs() (config, error) {
@@ -59,6 +64,15 @@ func parseArgs() (config, error) {
 	}
 
 	cfg.mock = os.Getenv("MOCK") == "true"
+	cfg.billing = strings.ToLower(strings.TrimSpace(os.Getenv("PRO_BILLING"))) != "off"
+	cfg.invoices = strings.ToLower(strings.TrimSpace(os.Getenv("PRO_INVOICES"))) != "off"
+
+	prices, err := proledger.PricesFromEnv(os.Getenv)
+	if err != nil {
+		return cfg, fmt.Errorf("prices: %w", err)
+	}
+
+	cfg.prices = prices
 
 	if v := strings.TrimSpace(os.Getenv("PRO_GRACE_DAYS")); v != "" {
 		n, err := strconv.Atoi(v)

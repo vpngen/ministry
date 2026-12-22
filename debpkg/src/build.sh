@@ -13,6 +13,7 @@ go build -C ministry/cmd/readpush -o ../../../bin/readpush
 go build -C ministry/cmd/readpushvip -o ../../../bin/readpushvip
 go build -C ministry/cmd/ckvip-push -o ../../../bin/ckvip-push
 go build -C ministry/cmd/createbrigade -o ../../../bin/createbrigade
+go build -C ministry/cmd/procreate -o ../../../bin/procreate
 go build -C ministry/cmd/restorebrigadier -o ../../../bin/restorebrigadier
 go build -C ministry/cmd/syncstats -o ../../../bin/syncstats
 go build -C ministry/cmd/recodesnaps -o ../../../bin/recodesnaps

@@ -7,8 +7,9 @@
 //	prokey -ch -j -tgid <telegram id XOR cover> -tg <telegram id> -bid <obfuscated brigade id> -included
 //
 // The chat must own the brigade (head.pro_telegram_ids, covered id); without
-// -bid the chat's only PRO brigade is taken. An extra key needs state paid (a
-// trial has the included keys only), at most one request per
+// -bid the chat's only PRO brigade is taken. An extra key needs state paid or
+// trial (trial: free, within PRO_TRIAL_MAX_BASIC / _UNLIM per kind beyond
+// the included set, decision 39), at most one request per
 // PRO_KEY_ISSUE_MINUTES and PRO_KEY_ISSUES_PER_DAY per brigade, and the cap of
 // internal/prokeys. The included set (PRO_INCLUDED_KEYS keys of
 // PRO_INCLUDED_KIND, Unlim by Nataliia's decision of 2026-12-19) is issued
@@ -53,27 +54,30 @@ import (
 )
 
 const (
-	defaultDatabaseURL  = "postgresql:///vgdept"
-	defaultIncludedKeys = 3  // PRO_INCLUDED_KEYS, decision 24
-	defaultIssueMinutes = 10 // PRO_KEY_ISSUE_MINUTES: one extra-key request per brigade per this interval
-	defaultIssuesPerDay = 5  // PRO_KEY_ISSUES_PER_DAY: extra-key requests per brigade per 24 h
-	defaultRealmPerHour = 30 // PRO_KEY_REALM_PER_HOUR: node mode, extra-key requests of all brigades of one node per hour (0 = off)
-	defaultLogTag       = "prokey"
+	defaultDatabaseURL   = "postgresql:///vgdept"
+	defaultIncludedKeys  = 3  // PRO_INCLUDED_KEYS, decision 24
+	defaultIssueMinutes  = 10 // PRO_KEY_ISSUE_MINUTES: one extra-key request per brigade per this interval
+	defaultIssuesPerDay  = 5  // PRO_KEY_ISSUES_PER_DAY: extra-key requests per brigade per 24 h
+	defaultRealmPerHour  = 30 // PRO_KEY_REALM_PER_HOUR: node mode, extra-key requests of all brigades of one node per hour (0 = off)
+	defaultTrialMaxBasic = 20 // PRO_TRIAL_MAX_BASIC: Basic keys beyond the included set a trial may hold (decision 39; 0 = none in trial)
+	defaultTrialMaxUnlim = 20 // PRO_TRIAL_MAX_UNLIM: the same for Unlim
+	defaultLogTag        = "prokey"
 )
 
 // Statuses of the answer (code in the comment).
 const (
 	statusIssued          = "issued"            // 200: an extra key was created
 	statusIncluded        = "included"          // 200: the included set is complete (issued may be 0)
+	statusRevoked         = "revoked"           // 200: the key is switched off at the partner (or was already)
 	statusBadArgs         = "bad_args"          // 400
 	statusNotOwner        = "not_owner"         // 403: the chat does not own the brigade / has no PRO brigade
 	statusNotFound        = "not_found"         // 404: no PRO row
-	statusNotPaid         = "not_paid"          // 409: extra keys need state paid; included needs trial or paid
+	statusNotPaid         = "not_paid"          // 409: extra keys and the included set need state trial or paid
 	statusDuplicate       = "duplicate_request" // 409: the request id was used before
 	statusDeleted         = "deleted"           // 410
 	statusNoBillingUser   = "no_billing_user"   // 422: reserve the brigade first
 	statusBillingMismatch = "billing_mismatch"  // 422: the Telegram id belongs to another billing user
-	statusCapReached      = "cap_reached"       // 423
+	statusCapReached      = "cap_reached"       // 423: PRO_MAX_ACTIVE_KEYS, or the trial cap of the kind (max says which)
 	statusRateLimited     = "rate_limited"      // 429, until says when
 	statusPartnerError    = "partner_error"     // 502
 	statusPartnerOff      = "partner_off"       // 503: PRO_ADMIN_TOKEN / products not configured
@@ -107,6 +111,7 @@ type answer struct {
 	Issued    int    `json:"issued,omitempty"`     // included: keys created by this call
 	Had       int    `json:"had,omitempty"`        // included: keys that were already there
 	Until     string `json:"until,omitempty"`      // rate_limited: next request allowed at, RFC 3339
+	Max       int    `json:"max,omitempty"`        // cap_reached in trial: the cap of the kind that was hit
 }
 
 type args struct {
@@ -120,16 +125,20 @@ type args struct {
 	jout     bool
 	node     bool      // node mode: no chat, realm-bound
 	realm    uuid.UUID // node mode: the realm of the calling node's SSH key
+	action   string    // node mode: issue (default) | revoke
+	goodID   string    // node mode, revoke: the partner good to switch off
 }
 
 type config struct {
-	dbURL        string
-	obfsUUID     uuid.UUID
-	included     int
-	includedKind string // PRO_INCLUDED_KIND: unlim (default, Nataliia 2026-12-19: "все анлим") | basic
-	issueEvery   time.Duration
-	issuesPerDay int
-	realmPerHour int // node mode only
+	dbURL         string
+	obfsUUID      uuid.UUID
+	included      int
+	includedKind  string // PRO_INCLUDED_KIND: unlim (default, Nataliia 2026-12-19: "все анлим") | basic
+	issueEvery    time.Duration
+	issuesPerDay  int
+	realmPerHour  int // node mode only
+	trialMaxBasic int // extra Basic keys a trial may hold, free (decision 39)
+	trialMaxUnlim int // extra Unlim keys a trial may hold, free
 }
 
 func main() {
@@ -276,7 +285,8 @@ func parseArgs() (args, error) {
 
 func readConfigs() (config, error) {
 	cfg := config{dbURL: os.Getenv("DB_URL"), included: defaultIncludedKeys, includedKind: partner.KindUnlim,
-		issueEvery: defaultIssueMinutes * time.Minute, issuesPerDay: defaultIssuesPerDay, realmPerHour: defaultRealmPerHour}
+		issueEvery: defaultIssueMinutes * time.Minute, issuesPerDay: defaultIssuesPerDay, realmPerHour: defaultRealmPerHour,
+		trialMaxBasic: defaultTrialMaxBasic, trialMaxUnlim: defaultTrialMaxUnlim}
 	if cfg.dbURL == "" {
 		cfg.dbURL = defaultDatabaseURL
 	}
@@ -296,6 +306,8 @@ func readConfigs() (config, error) {
 		{"PRO_INCLUDED_KEYS", &cfg.included, 0},
 		{"PRO_KEY_ISSUES_PER_DAY", &cfg.issuesPerDay, 1},
 		{"PRO_KEY_REALM_PER_HOUR", &cfg.realmPerHour, 0},
+		{"PRO_TRIAL_MAX_BASIC", &cfg.trialMaxBasic, 0},
+		{"PRO_TRIAL_MAX_UNLIM", &cfg.trialMaxUnlim, 0},
 	} {
 		v := strings.TrimSpace(os.Getenv(k.name))
 		if v == "" {

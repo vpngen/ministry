@@ -1,6 +1,6 @@
 // proreq - the ministry's poll for PRO key requests that keydesks spool on
 // their nodes (PRO_STATE_TRIAL.md 10; timer vg-proreq every 10 s). For every
-// realm hosting paid PRO brigades it runs "prorequests -uuid <brigade>..." on
+// realm hosting active (trial or paid) PRO brigades it runs "prorequests -uuid <brigade>..." on
 // the realm (dc-mgmt pro-requests -> keydesk pro_requests.sh on each node)
 // and feeds every returned request to "prokey -node -realm <realm> -j" on
 // this host: the same checks, limits, journal and partner call as a request
@@ -63,12 +63,12 @@ func setLogTag() string {
 	return filepath.Base(executable)
 }
 
-// paid PRO brigades that still exist
+// active PRO brigades (trial or paid, decision 39: a trial issues keys too) that still exist
 const sqlPaidBrigades = `
 SELECT bp.brigade_id
 FROM head.brigadier_pro bp
 LEFT JOIN head.deleted_brigadiers d ON d.brigade_id = bp.brigade_id
-WHERE bp.state = 'paid' AND d.brigade_id IS NULL
+WHERE bp.state IN ('trial', 'paid') AND d.brigade_id IS NULL
 `
 
 type config struct {
@@ -79,7 +79,7 @@ type config struct {
 	silent     bool
 }
 
-// realmGroup: one realm and the paid brigades living there.
+// realmGroup: one realm and the active PRO brigades living there.
 type realmGroup struct {
 	realmID  uuid.UUID
 	addr     netip.AddrPort
@@ -93,6 +93,10 @@ type nodeRequest struct {
 	RequestID string `json:"request_id"`
 	CreatedAt string `json:"created_at"`
 	ControlIP string `json:"control_ip,omitempty"`
+	// Action "" / issue: a new key of Kind; revoke: switch the partner key
+	// GoodID off (decision 39, the brigadier's own switch-off from the keydesk).
+	Action string `json:"action,omitempty"`
+	GoodID string `json:"good_id,omitempty"`
 }
 
 type realmAnswer struct {
@@ -105,8 +109,10 @@ type realmAnswer struct {
 // prokeyRequest is the stdin of prokey -node.
 type prokeyRequest struct {
 	BrigadeID string `json:"brigade_id"`
-	Kind      string `json:"kind"`
+	Kind      string `json:"kind,omitempty"`
 	RequestID string `json:"request_id"`
+	Action    string `json:"action,omitempty"`
+	GoodID    string `json:"good_id,omitempty"`
 }
 
 type prokeyAnswer struct {
@@ -145,7 +151,7 @@ func main() {
 
 	if len(groups) == 0 {
 		if !cfg.silent {
-			log.Printf("%s: no paid PRO brigades, nothing to poll\n", LogTag)
+			log.Printf("%s: no active PRO brigades, nothing to poll\n", LogTag)
 		}
 
 		return
@@ -186,20 +192,25 @@ func main() {
 			}
 
 			if _, ok := g.brigades[brigade]; !ok {
-				log.Printf("%s: realm %s: request %s names brigade %s, which is not a paid PRO brigade of this realm; skipped\n", LogTag, g.realmID, req.RequestID, brigade)
+				log.Printf("%s: realm %s: request %s names brigade %s, which is not an active PRO brigade of this realm; skipped\n", LogTag, g.realmID, req.RequestID, brigade)
 
 				continue
 			}
 
-			a, err := runProkey(ctx, cfg.prokey, g.realmID, prokeyRequest{BrigadeID: brigade.String(), Kind: req.Kind, RequestID: req.RequestID})
+			what := req.Kind
+			if req.Action == "revoke" {
+				what = "revoke " + req.GoodID
+			}
+
+			a, err := runProkey(ctx, cfg.prokey, g.realmID, prokeyRequest{BrigadeID: brigade.String(), Kind: req.Kind, RequestID: req.RequestID, Action: req.Action, GoodID: req.GoodID})
 			if err != nil {
-				log.Printf("%s: realm %s brigade %s kind %s request %s: prokey: %s\n", LogTag, g.realmID, brigade, req.Kind, req.RequestID, err)
+				log.Printf("%s: realm %s brigade %s %s request %s: prokey: %s\n", LogTag, g.realmID, brigade, what, req.RequestID, err)
 
 				continue
 			}
 
-			log.Printf("%s: realm %s brigade %s kind %s request %s (from %s): %d %s %s\n",
-				LogTag, g.realmID, brigade, req.Kind, req.RequestID, req.ControlIP, a.Code, a.Status, a.Message)
+			log.Printf("%s: realm %s brigade %s %s request %s (from %s): %d %s %s\n",
+				LogTag, g.realmID, brigade, what, req.RequestID, req.ControlIP, a.Code, a.Status, a.Message)
 		}
 	}
 
@@ -238,7 +249,7 @@ func readConfig(silent bool) (config, error) {
 	return cfg, nil
 }
 
-// paidRealms groups the paid PRO brigades by their (active) realm, sorted by realm id.
+// paidRealms groups the active PRO brigades (trial or paid) by their (active) realm, sorted by realm id.
 func paidRealms(ctx context.Context, db *pgxpool.Pool) ([]realmGroup, error) {
 	rows, err := db.Query(ctx, sqlPaidBrigades)
 	if err != nil {

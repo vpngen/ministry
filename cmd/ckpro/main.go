@@ -1,6 +1,9 @@
 // ckpro - the PRO state poller (mirror of ckvip for head.brigadier_pro).
 //
 // Every run, in this order:
+//  0. the partner's paid-users feed (billing.go): a paid PRO subscription
+//     good makes its brigade paid until the good's expiry, push
+//     pro.paid_started once; renewals move paid_until (PRO_BILLING=off disables);
 //  1. trials whose trial_until passed become expired (claim closed, push pro.trial_ended);
 //  2. paid periods older than paid_until + PRO_GRACE_DAYS become expired (push pro.expired);
 //  3. the push series is queued once per brigade and event: tips pro.trial_day1,
@@ -16,7 +19,11 @@
 //  6. socket keys with the partner (keys.go): goods lists of PRO brigades pulled
 //     into head.brigadier_pro_keys, keys of ended brigades revoked, included
 //     keys issued when the partner has an issue endpoint. Off unless
-//     PRO_PRODUCT_BASIC / PRO_PRODUCT_UNLIM is set.
+//     PRO_PRODUCT_BASIC / PRO_PRODUCT_UNLIM is set;
+//  7. the ledger (invoices.go, internal/proledger): a paid month that ended
+//     without a renewal gets its invoice (next subscription + the keys of the
+//     month) and the push pro.invoice; renewals and first payments seen in
+//     step 0 write theirs as paid. PRO_INVOICES=off disables.
 //
 // Nothing here touches VIP rows or free-brigade lifecycle. MOCK=true skips SSH
 // and the partner (the cards step runs: it only writes the database).
@@ -75,6 +82,21 @@ func main() {
 		log.Fatalf("%s: Can't queue reminders: %s\n", LogTag, err)
 	}
 
+	// step 0: payments seen in the partner's feed become paid before the
+	// node step, so the switch reaches the node in the same run
+	var client *partner.Client
+
+	if !cfg.mock && cfg.partner.Enabled() {
+		client, err = partner.New(cfg.partner, nil)
+		if err != nil {
+			log.Fatalf("%s: Can't create partner client: %s\n", LogTag, err)
+		}
+
+		if err := applyBilling(ctx, db, client, cfg, now); err != nil {
+			log.Fatalf("%s: %s\n", LogTag, err)
+		}
+	}
+
 	if err := applyToNodes(ctx, db, sshconf, cfg.mock, cfg.silent); err != nil {
 		log.Fatalf("%s: Can't apply to nodes: %s\n", LogTag, err)
 	}
@@ -83,13 +105,14 @@ func main() {
 		log.Fatalf("%s: Can't give cards: %s\n", LogTag, err)
 	}
 
-	if cfg.mock || !cfg.partner.Enabled() {
-		return
+	if cfg.invoices {
+		if err := issueInvoices(ctx, db, now, cfg.prices, cfg.silent); err != nil {
+			log.Fatalf("%s: Can't issue invoices: %s\n", LogTag, err)
+		}
 	}
 
-	client, err := partner.New(cfg.partner, nil)
-	if err != nil {
-		log.Fatalf("%s: Can't create partner client: %s\n", LogTag, err)
+	if client == nil {
+		return
 	}
 
 	if err := runKeys(ctx, db, client, now, cfg); err != nil {

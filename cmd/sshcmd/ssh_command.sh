@@ -30,6 +30,11 @@ elif [ "restorebrigadier" = "${cmd}" ]; then
     "${basedir}"/restorebrigadier "$@"
 elif [ "protrial" = "${cmd}" ]; then
     OBFS_UUID="${OBFS_UUID}" PRO_TRIAL_DAYS="${PRO_TRIAL_DAYS}" PRO_TRIALS_CLOSED="${PRO_TRIALS_CLOSED}" "${basedir}"/protrial "$@"
+elif [ "procreate" = "${cmd}" ]; then
+    # a brand-new PRO brigade for the chat (bot: «Хочу новую PRO-бригаду»); PRO_NEW_FLOOR / PRO_NEW_BRIGADES_CLOSED / PRO_REALM_ID are optional
+    OBFS_UUID="${OBFS_UUID}" PRO_TRIAL_DAYS="${PRO_TRIAL_DAYS}" PRO_TRIALS_CLOSED="${PRO_TRIALS_CLOSED}" \
+    PRO_NEW_BRIGADES_CLOSED="${PRO_NEW_BRIGADES_CLOSED}" PRO_NEW_FLOOR="${PRO_NEW_FLOOR}" PRO_REALM_ID="${PRO_REALM_ID}" \
+    "${basedir}"/procreate "$@"
 elif [ "prokey" = "${cmd}" ]; then
     # PRO socket keys for the bot; the partner knobs (PRO_PRODUCT_*, PRO_ADMIN_TOKEN) live in ckpro.env
     if [ -s /etc/vgdept/ckpro.env ]; then

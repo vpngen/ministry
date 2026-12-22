@@ -116,6 +116,12 @@ contents:
     mode: 0005
     owner: root
     group: root
+- src: bin/procreate
+  dst: /opt/vg-head-vpnapi/procreate
+  file_info:
+    mode: 0005
+    owner: root
+    group: root
 - src: bin/prokey
   dst: /opt/vg-head-vpnapi/prokey
   file_info:

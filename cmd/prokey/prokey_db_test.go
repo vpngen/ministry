@@ -261,7 +261,8 @@ func TestProkeyNode(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 	f := prokeystest.New(basic, unlim).AdminStyle()
-	cfg := config{obfsUUID: f.Cfg.ObfsUUID, included: 3, includedKind: partner.KindUnlim, issueEvery: 10 * time.Minute, issuesPerDay: 5, realmPerHour: 2}
+	cfg := config{obfsUUID: f.Cfg.ObfsUUID, included: 3, includedKind: partner.KindUnlim, issueEvery: 10 * time.Minute, issuesPerDay: 5, realmPerHour: 3,
+		trialMaxBasic: 1, trialMaxUnlim: 20}
 
 	realm, other := testRealm(t, db), testRealm(t, db)
 	paid := proBrigade(t, db, "paid", 24537000000011)
@@ -299,15 +300,22 @@ func TestProkeyNode(t *testing.T) {
 		t.Fatalf("partner calls: %v", f.Issued)
 	}
 
-	// a trial brigade on the same node: extras refused
+	// a trial brigade on the same node: extras are free within the trial cap (decision 39)
 	a = base
 	a.bid, a.request = trial, "n-2"
 
-	if answ := run(ctx, db, f, cfg, a, now); answ.Code != 409 || answ.Status != statusNotPaid {
-		t.Fatalf("trial from node: %+v", answ)
+	if answ := run(ctx, db, f, cfg, a, now); answ.Code != 200 || answ.Status != statusIssued || len(f.Issued) != 2 || f.Issued[1] != "2002|"+basic {
+		t.Fatalf("trial from node: %+v %v", answ, f.Issued)
 	}
 
-	// the node limit counts every brigade of the realm: 2 per hour here
+	// the cap of the kind: one Basic in trial here, the second is refused before any limit
+	a.request = "n-2b"
+
+	if answ := run(ctx, db, f, cfg, a, now.Add(11*time.Minute)); answ.Code != 423 || answ.Status != statusCapReached || answ.Max != 1 || answ.Active != 1 || answ.Kind != partner.KindBasic || len(f.Issued) != 2 {
+		t.Fatalf("trial cap: %+v %v", answ, f.Issued)
+	}
+
+	// the node limit counts every brigade of the realm: 3 per hour here
 	a = base
 	a.request = "n-3"
 
@@ -317,7 +325,7 @@ func TestProkeyNode(t *testing.T) {
 
 	a.request = "n-4"
 
-	if answ := run(ctx, db, f, cfg, a, now.Add(22*time.Minute)); answ.Code != 429 || answ.Status != statusRateLimited || !contains(answ.Message, "node") || len(f.Issued) != 2 {
+	if answ := run(ctx, db, f, cfg, a, now.Add(22*time.Minute)); answ.Code != 429 || answ.Status != statusRateLimited || !contains(answ.Message, "node") || len(f.Issued) != 3 {
 		t.Fatalf("node limit: %+v %v", answ, f.Issued)
 	}
 

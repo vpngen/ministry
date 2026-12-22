@@ -32,6 +32,12 @@ SELECT count(*), min(event_time), max(event_time)
 FROM head.brigadier_pro_actions
 WHERE brigade_id = $1 AND event_name = $2 AND event_time > $3
 `
+	// active partner keys of one kind, as last synced from the partner
+	sqlActiveKindCount = `
+SELECT count(*)
+FROM head.brigadier_pro_keys
+WHERE brigade_id = $1 AND kind = $2 AND good_id <> '' AND revoked_at IS NULL
+`
 )
 
 // run decides and acts; every outcome is an answer, only infrastructure
@@ -66,6 +72,10 @@ func run(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, cfg config, a
 		return answer{Code: 500, Status: statusError, BrigadeID: out, Message: "pro state: " + err.Error()}
 	case deleted:
 		return answer{Code: 410, Status: statusDeleted, BrigadeID: out, Message: "brigade deleted"}
+	}
+
+	if a.action == actionRevoke {
+		return revokeKey(ctx, db, p, a, id, out)
 	}
 
 	if a.included {
@@ -113,15 +123,19 @@ func resolveBrigade(ctx context.Context, db *pgxpool.Pool, cfg config, a args) (
 	}
 }
 
-// extraKey: one more key for a paid brigade, within the request limits.
+// extraKey: one more key for an active brigade, within the request limits.
+// Paid: billed by the day from the invoice. Trial: free, within the per-kind
+// trial cap (decision 39: the guide tells brigadiers to hand out test keys;
+// the cap bounds what one trial costs us at the partner).
 func extraKey(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, cfg config, a args, id uuid.UUID, out, state string, now time.Time) answer {
-	if state != "paid" {
-		msg := "extra keys need a paid PRO; the brigade is " + state
-		if state == "trial" {
-			msg = "a trial has the included keys only"
+	switch state {
+	case "paid":
+	case "trial":
+		if answ, capped := trialCapped(ctx, db, cfg, a.kind, id, out); capped {
+			return answ
 		}
-
-		return answer{Code: 409, Status: statusNotPaid, BrigadeID: out, Message: msg}
+	default:
+		return answer{Code: 409, Status: statusNotPaid, BrigadeID: out, Message: "extra keys need an active PRO; the brigade is " + state}
 	}
 
 	if until, ok := rateLimited(ctx, db, cfg, id, now); ok {
@@ -157,6 +171,45 @@ func extraKey(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, cfg conf
 	}
 
 	return issuedAnswer(out, a.kind, res)
+}
+
+// trialLimit: how many keys of the kind a trial brigade holds beyond the
+// included set, and the cap for that kind. The included keys are of
+// cfg.includedKind, so they do not count against it.
+func trialLimit(cfg config, kind string, active int) (extra, max int) {
+	max = cfg.trialMaxBasic
+	if kind == partner.KindUnlim {
+		max = cfg.trialMaxUnlim
+	}
+
+	extra = active
+	if kind == cfg.includedKind {
+		extra -= cfg.included
+	}
+
+	if extra < 0 {
+		extra = 0
+	}
+
+	return extra, max
+}
+
+// trialCapped answers 423 cap_reached when a trial brigade holds its cap of
+// the kind already (a cap of 0 closes the kind in trial); the count is the
+// synced partner list, refreshed by every issue and by ckpro.
+func trialCapped(ctx context.Context, db *pgxpool.Pool, cfg config, kind string, id uuid.UUID, out string) (answer, bool) {
+	var active int
+	if err := db.QueryRow(ctx, sqlActiveKindCount, id, kind).Scan(&active); err != nil {
+		return answer{Code: 500, Status: statusError, BrigadeID: out, Message: "count keys: " + err.Error()}, true
+	}
+
+	extra, max := trialLimit(cfg, kind, active)
+	if extra < max {
+		return answer{}, false
+	}
+
+	return answer{Code: 423, Status: statusCapReached, BrigadeID: out, Kind: kind, Active: active, Max: max,
+		Message: fmt.Sprintf("a trial may hold %d extra %s keys, this brigade has %d", max, kind, extra)}, true
 }
 
 // rateLimited: PRO_KEY_ISSUES_PER_DAY requests per 24 h and one per

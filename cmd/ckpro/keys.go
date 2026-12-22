@@ -47,7 +47,9 @@ LIMIT $2
 	// the end has passed. The end is the last 'end' (ckpro) or 'cancel'
 	// (proctl prooff) journal row; a row set by hand without one falls back
 	// to the state's update_time. A brigade that pays within the delay is
-	// 'paid' again and drops out of this list, keys untouched.
+	// 'paid' again and drops out of this list, keys untouched. A trial that
+	// ended unpaid gets no delay (decision 39, the pushes promise the keys
+	// are off the day after): $3 is now, $2 is now minus the delay.
 	sqlBrigadesToRevoke = `
 SELECT DISTINCT k.brigade_id, bp.state
 FROM head.brigadier_pro_keys k
@@ -57,17 +59,27 @@ WHERE k.revoked_at IS NULL AND k.good_id <> ''
   AND COALESCE(
         (SELECT max(a.event_time) FROM head.brigadier_pro_actions a
          WHERE a.brigade_id = bp.brigade_id AND a.event_name IN ('end', 'cancel')),
-        bp.update_time) <= $2
+        bp.update_time) <= CASE WHEN bp.reason = 'trial ended' THEN $3 ELSE $2 END
 ORDER BY k.brigade_id
 LIMIT $1
 `
+	// Active brigades whose included set was not issued in the current PRO
+	// period: no keys_included row newer than the last 'end' / 'cancel'. A
+	// trial that ended unpaid loses its keys; when it pays later, the set is
+	// issued again (IssueIncludedForBrigade only adds what is missing).
 	sqlBrigadesToIssue = `
 SELECT bp.brigade_id
 FROM head.brigadier_pro bp
 LEFT JOIN head.deleted_brigadiers d ON d.brigade_id = bp.brigade_id
 WHERE d.brigade_id IS NULL
   AND bp.state IN ('trial', 'paid')
-  AND NOT EXISTS (SELECT 1 FROM head.brigadier_pro_actions a WHERE a.brigade_id = bp.brigade_id AND a.event_name = $1)
+  AND NOT EXISTS (
+        SELECT 1 FROM head.brigadier_pro_actions a
+        WHERE a.brigade_id = bp.brigade_id AND a.event_name = $1
+          AND a.event_time >= COALESCE(
+                (SELECT max(e.event_time) FROM head.brigadier_pro_actions e
+                 WHERE e.brigade_id = bp.brigade_id AND e.event_name IN ('end', 'cancel')),
+                '-infinity'::timestamp))
 ORDER BY bp.update_time
 LIMIT $2
 `
@@ -120,7 +132,7 @@ func revokeEndedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, n
 		return nil
 	}
 
-	rows, err := db.Query(ctx, sqlBrigadesToRevoke, maxCalls, now.Add(-delay))
+	rows, err := db.Query(ctx, sqlBrigadesToRevoke, maxCalls, now.Add(-delay), now)
 	if err != nil {
 		return fmt.Errorf("brigades to revoke: %w", err)
 	}
@@ -155,12 +167,14 @@ func revokeEndedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, n
 	return nil
 }
 
-// issueIncludedKeys gives every new PRO brigade its included keys once.
-// Only with a partner_api issue keyed by user_id (PRO_ISSUE_URL): the billing
-// admin API is keyed by Telegram id, which ckpro does not have, so in that
-// style the included set is issued by the bot path at the claim (prokey verb).
+// issueIncludedKeys gives every new PRO brigade its included keys once: a
+// brigade that became paid from the billing feed without a claim through the
+// bot gets its set here. With the billing admin API the billing user is found
+// by the brigade's user id (prokeys.IssueIncludedForBrigade, 2026-12-21); with
+// a partner_api issue (PRO_ISSUE_URL) the old per-key loop runs.
 func issueIncludedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, included int, kind string, maxCalls int, silent bool) error {
-	if p.Config().IssueStyle() != partner.IssueStyleAPI || included <= 0 {
+	style := p.Config().IssueStyle()
+	if (style != partner.IssueStyleAPI && style != partner.IssueStyleAdmin) || included <= 0 {
 		return nil
 	}
 
@@ -179,6 +193,21 @@ func issueIncludedKeys(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner,
 	}
 
 	for _, id := range ids {
+		if style == partner.IssueStyleAdmin {
+			rep, err := prokeys.IssueIncludedForBrigade(ctx, db, p, id, kind, included)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%s: included set for %s: %s\n", LogTag, id, err)
+
+				continue
+			}
+
+			if rep.Issued > 0 || !silent {
+				fmt.Fprintf(os.Stderr, "%s: included set for %s: %d issued, %d already there\n", LogTag, id, rep.Issued, rep.Had)
+			}
+
+			continue
+		}
+
 		// what the partner already has for the brigade counts (a VIP brigade may hold keys)
 		if _, err := prokeys.Sync(ctx, db, p, id); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: keys sync before issue %s: %s\n", LogTag, id, err)

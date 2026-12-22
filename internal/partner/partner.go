@@ -90,12 +90,24 @@ type Config struct {
 
 	ProductBasic []string // PRO_PRODUCT_BASIC: product ids that are a Basic key (first = the one we issue)
 	ProductUnlim []string // PRO_PRODUCT_UNLIM: product ids that are an Unlim key
+	ProductSub   []string // PRO_PRODUCT_SUB: the PRO subscription products (a paid good of one = PRO paid until its expiry); default the four of 2026-12-08
 
 	MaxActiveKeys int // PRO_MAX_ACTIVE_KEYS: active partner keys a brigade may hold (default 200)
 }
 
 // DefaultMaxActiveKeys is the per-brigade cap when PRO_MAX_ACTIVE_KEYS is unset (Yusup, 2026-12-15).
 const DefaultMaxActiveKeys = 200
+
+// DefaultProductSub - the partner's PRO subscription products (Oleg K.,
+// 2026-12-08): PRO month / year for the first payment after a trial, Upgrade
+// month / year for VIP -> PRO. A paid good of one of them in the feed means
+// "PRO paid until the good's expiry" (PRO_STATE_TRIAL.md 8.2 item 3).
+var DefaultProductSub = []string{
+	"c510ec38-ac7e-4557-86d7-616fc2630327", // PRO-бригада на месяц
+	"f7d125ac-2d89-4af8-b094-11d819cfecf4", // PRO-бригада на год
+	"8b1482a7-2999-4617-b293-02f73a7d9913", // PRO Upgrade на месяц
+	"07210931-0ec4-4efd-a238-d4f5ab9b5761", // PRO Upgrade на год
+}
 
 // ConfigFromEnv reads the knobs; Enabled is false when no PRO product id is
 // configured, callers then skip the partner entirely.
@@ -112,8 +124,13 @@ func ConfigFromEnv() (Config, error) {
 		AdminToken:    strings.TrimSpace(os.Getenv("PRO_ADMIN_TOKEN")),
 		ProductBasic:  splitList(os.Getenv("PRO_PRODUCT_BASIC")),
 		ProductUnlim:  splitList(os.Getenv("PRO_PRODUCT_UNLIM")),
+		ProductSub:    splitList(os.Getenv("PRO_PRODUCT_SUB")),
 
 		MaxActiveKeys: DefaultMaxActiveKeys,
+	}
+
+	if len(cfg.ProductSub) == 0 {
+		cfg.ProductSub = append([]string(nil), DefaultProductSub...)
 	}
 
 	if cfg.RevokeSubject == "" {
@@ -243,6 +260,19 @@ func (c Config) IssueStyle() string {
 // Enabled: at least one PRO product id is known.
 func (c Config) Enabled() bool {
 	return len(c.ProductBasic)+len(c.ProductUnlim) > 0
+}
+
+// IsSubscription: the product is one of the PRO subscription products.
+func (c Config) IsSubscription(productID string) bool {
+	productID = strings.ToLower(strings.TrimSpace(productID))
+
+	for _, p := range c.ProductSub {
+		if p == productID {
+			return true
+		}
+	}
+
+	return false
 }
 
 // KindOf maps a product id to basic | unlim; ok is false for any other product
@@ -423,6 +453,36 @@ func (c *Client) doMethod(ctx context.Context, method, url, token string, body a
 	}
 
 	return resp.StatusCode, payload, nil
+}
+
+// Feed is the partner's whole paid-users feed, the list ckvip polls every
+// minute: every active good of every user with its product and expiry. Same
+// URL as a user's goods list; the ministry token (sub list_keys) selects it.
+func (c *Client) Feed(ctx context.Context) ([]Good, []byte, error) {
+	tok, err := c.token(nil, "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("token: %w", err)
+	}
+
+	status, payload, err := c.do(ctx, c.cfg.KeyListURL, tok, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("feed: %w", err)
+	}
+
+	if status != http.StatusOK {
+		return nil, payload, fmt.Errorf("%w: feed: HTTP %d: %.200s", ErrPartner, status, payload)
+	}
+
+	var list listResponse
+	if err := json.Unmarshal(payload, &list); err != nil {
+		return nil, payload, fmt.Errorf("%w: feed: %w: %.200s", ErrBadAnswer, err, payload)
+	}
+
+	if list.Result != "success" {
+		return nil, payload, fmt.Errorf("%w: feed: result %q", ErrPartner, list.Result)
+	}
+
+	return list.Data, payload, nil
 }
 
 // Goods lists the goods of one partner user (brigade) with their content.

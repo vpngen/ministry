@@ -321,13 +321,22 @@ func realmCommand(g realmGroup) string {
 	return b.String()
 }
 
+// askRealm polls one realm. The realm's stderr goes to the journal only when
+// the call failed or brought requests or node errors: an idle poll is silent.
 func askRealm(ctx context.Context, sshconf *ssh.ClientConfig, g realmGroup) (*realmAnswer, error) {
-	out, err := callRealmOutput(ctx, sshconf, g.addr, realmCommand(g))
+	out, stderr, err := callRealmOutput(ctx, sshconf, g.addr, realmCommand(g))
 	if err != nil {
+		logLines(stderr)
+
 		return nil, err
 	}
 
-	return parseRealmAnswer(out)
+	a, err := parseRealmAnswer(out)
+	if err != nil || len(a.Requests) > 0 || len(a.Errors) > 0 {
+		logLines(stderr)
+	}
+
+	return a, err
 }
 
 func parseRealmAnswer(out []byte) (*realmAnswer, error) {

@@ -30,8 +30,8 @@ LEFT JOIN head.deleted_brigadiers d ON d.brigade_id = bp.brigade_id
 LEFT JOIN head.pro_invoices i ON i.brigade_id = bp.brigade_id AND i.period_end = bp.paid_until
 WHERE bp.state IN ('paid', 'expired')
   AND bp.paid_until IS NOT NULL
-  AND bp.paid_until <= $1
-  AND bp.paid_until > $1 - $2 * INTERVAL '1 DAY'
+  AND bp.paid_until <= $1::timestamp
+  AND bp.paid_until > $1::timestamp - $2::int * INTERVAL '1 DAY'
   AND d.brigade_id IS NULL
   AND i.invoice_id IS NULL
 ORDER BY bp.paid_until

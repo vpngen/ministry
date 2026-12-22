@@ -290,19 +290,19 @@ ON CONFLICT (brigade_id, event_type) DO UPDATE SET vars = EXCLUDED.vars, sent_at
 `
 	sqlMarkPaid = `
 UPDATE head.pro_invoices
-SET status = 'paid', paid_at = $3, payment_ref = CASE WHEN payment_ref = '' THEN $4 ELSE payment_ref || ' | ' || $4 END
-WHERE brigade_id = $1 AND status = 'open' AND period_end <= $2
+SET status = 'paid', paid_at = $3::timestamp, payment_ref = CASE WHEN payment_ref = '' THEN $4::text ELSE payment_ref || ' | ' || $4::text END
+WHERE brigade_id = $1 AND status = 'open' AND period_end <= $2::timestamp
 RETURNING invoice_id
 `
 	sqlMarkPaidOne = `
 UPDATE head.pro_invoices
-SET status = 'paid', paid_at = $2, payment_ref = CASE WHEN payment_ref = '' THEN $3 ELSE payment_ref || ' | ' || $3 END
+SET status = 'paid', paid_at = $2::timestamp, payment_ref = CASE WHEN payment_ref = '' THEN $3::text ELSE payment_ref || ' | ' || $3::text END
 WHERE invoice_id = $1 AND status = 'open'
 RETURNING brigade_id
 `
 	sqlVoid = `
 UPDATE head.pro_invoices
-SET status = 'void', note = CASE WHEN note = '' THEN $2 ELSE note || ' | ' || $2 END
+SET status = 'void', note = CASE WHEN note = '' THEN $2::text ELSE note || ' | ' || $2::text END
 WHERE invoice_id = $1 AND status = 'open'
 RETURNING brigade_id
 `

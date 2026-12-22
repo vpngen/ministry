@@ -59,7 +59,7 @@ WHERE k.revoked_at IS NULL AND k.good_id <> ''
   AND COALESCE(
         (SELECT max(a.event_time) FROM head.brigadier_pro_actions a
          WHERE a.brigade_id = bp.brigade_id AND a.event_name IN ('end', 'cancel')),
-        bp.update_time) <= CASE WHEN bp.reason = 'trial ended' THEN $3 ELSE $2 END
+        bp.update_time) <= CASE WHEN bp.reason = 'trial ended' THEN $3::timestamp ELSE $2::timestamp END
 ORDER BY k.brigade_id
 LIMIT $1
 `

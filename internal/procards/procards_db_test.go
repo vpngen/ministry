@@ -12,7 +12,7 @@ import (
 )
 
 // TEST_DB_URL=postgres://postgres@127.0.0.1:54329/vgdept go test ./internal/procards
-// (schema with patch 028).
+// (schema with patches 028 and 030).
 func testDB(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
 
@@ -64,13 +64,13 @@ func TestImportAndGive(t *testing.T) {
 		{GiftID: "g2", Link: "https://t.me/cards?start=" + batch + "-2"},
 	}
 
-	st, err := Import(ctx, db, links, batch)
+	st, err := Import(ctx, db, links, PoolPro, batch)
 	if err != nil || st.Inserted != 2 || st.Duplicates != 0 {
 		t.Fatalf("import: %+v, %v", st, err)
 	}
 
 	// the same file again: nothing new
-	st, err = Import(ctx, db, links, batch)
+	st, err = Import(ctx, db, links, PoolPro, batch)
 	if err != nil || st.Inserted != 0 || st.Duplicates != 2 {
 		t.Fatalf("re-import: %+v, %v", st, err)
 	}
@@ -146,7 +146,7 @@ func TestImportAndGive(t *testing.T) {
 	}
 	tx.Rollback(ctx)
 
-	cards, err := List(ctx, db, "given", 100)
+	cards, err := List(ctx, db, "given", "", 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestSweep(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 
-	if _, err := Import(ctx, db, []ImportRow{{Link: "https://t.me/cards?start=" + batch + "-s1"}}, batch); err != nil {
+	if _, err := Import(ctx, db, []ImportRow{{Link: "https://t.me/cards?start=" + batch + "-s1"}}, PoolPro, batch); err != nil {
 		t.Fatal(err)
 	}
 
@@ -230,7 +230,7 @@ func TestSweep(t *testing.T) {
 	}
 
 	// refill: the waiting brigade is served, nobody else twice
-	if _, err := Import(ctx, db, []ImportRow{{Link: "https://t.me/cards?start=" + batch + "-s2"}}, batch); err != nil {
+	if _, err := Import(ctx, db, []ImportRow{{Link: "https://t.me/cards?start=" + batch + "-s2"}}, PoolPro, batch); err != nil {
 		t.Fatal(err)
 	}
 
@@ -242,5 +242,148 @@ func TestSweep(t *testing.T) {
 	res, err = Sweep(ctx, db, now, 10)
 	if err != nil || res.Given != 0 || res.PoolEmpty {
 		t.Fatalf("sweep 4 (nothing waits): %+v, %v", res, err)
+	}
+}
+
+// TestGift: a campaign pool is apart from the PRO pool (the sweep never takes
+// from it, a gift never spends the PRO stock), a gift resolves the chat's
+// brigade from the chat tables, a dry run writes nothing, and the one-card-
+// per-chat rule holds across pools.
+func TestGift(t *testing.T) {
+	db, batch := testDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	pool := "gift-" + batch
+
+	if _, err := Import(ctx, db, []ImportRow{
+		{GiftID: "c1", Link: "https://t.me/cards?start=" + batch + "-g1"},
+		{GiftID: "c2", Link: "https://t.me/cards?start=" + batch + "-g2"},
+	}, pool, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Import(ctx, db, []ImportRow{{Link: "https://t.me/x?start=" + batch}}, "bad pool", batch); !errors.Is(err, ErrBadPool) {
+		t.Fatalf("import into a bad pool name: %v", err)
+	}
+
+	paid, free, vipOld, vipNew := newBrigade(t, db), newBrigade(t, db), newBrigade(t, db), newBrigade(t, db)
+
+	const chatPaid, chatFree, chatVIP, chatUnknown = 24537000000301, 24537000000302, 24537000000303, 24537000000304
+
+	// registered before the fixtures: a failing fixture must not leave rows
+	// that block newBrigade's cleanup of brigadiers_ids
+	t.Cleanup(func() {
+		for _, id := range []uuid.UUID{paid, free, vipOld, vipNew} {
+			for _, tbl := range []string{"pro_telegram_ids", "free_telegram_ids", "vip_telegram_ids", "brigadier_pro", "deleted_brigadiers", "brigadiers"} {
+				db.Exec(ctx, "DELETE FROM head."+tbl+" WHERE brigade_id = $1", id)
+			}
+		}
+	})
+
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{"INSERT INTO head.brigadier_pro (brigade_id, state, paid_until) VALUES ($1, 'paid', NULL)", []any{paid}},
+		{"INSERT INTO head.pro_telegram_ids (brigade_id, telegram_id) VALUES ($1, $2)", []any{paid, chatPaid}},
+		{"INSERT INTO head.free_telegram_ids (brigade_id, telegram_id, lang) VALUES ($1, $2, 'en')", []any{free, chatFree}},
+		// the same chat owns an older deleted VIP brigade and a newer live one
+		{"INSERT INTO head.vip_telegram_ids (brigade_id, telegram_id, update_time) VALUES ($1, $2, $3)", []any{vipOld, chatVIP, now.Add(-48 * time.Hour)}},
+		{"INSERT INTO head.vip_telegram_ids (brigade_id, telegram_id, update_time) VALUES ($1, $2, $3)", []any{vipNew, chatVIP, now.Add(-24 * time.Hour)}},
+		// brigadiers rows for the name lookup; vipOld is deleted
+		{"INSERT INTO head.brigadiers (brigade_id, brigadier, person) VALUES ($1, $2, '{}')", []any{paid, "name-paid"}},
+		{"INSERT INTO head.brigadiers (brigade_id, brigadier, person) VALUES ($1, $2, '{}')", []any{free, "name-free"}},
+		{"INSERT INTO head.brigadiers (brigade_id, brigadier, person) VALUES ($1, $2, '{}')", []any{vipOld, "name-vip-old"}},
+		{"INSERT INTO head.brigadiers (brigade_id, brigadier, person) VALUES ($1, $2, '{}')", []any{vipNew, "name-vip-new"}},
+		{"INSERT INTO head.deleted_brigadiers (brigade_id, realm_id, reason) VALUES ($1, $2, 'test')", []any{vipOld, uuid.New()}},
+	} {
+		if _, err := db.Exec(ctx, q.sql, q.args...); err != nil {
+			t.Fatalf("fixture %s: %s", q.sql[:40], err)
+		}
+	}
+
+	// the sweep sees an empty PRO pool although the campaign pool is full
+	res, err := Sweep(ctx, db, now, 10)
+	if err != nil || res.Given != 0 || !res.PoolEmpty {
+		t.Fatalf("sweep with only campaign cards: %+v, %v", res, err)
+	}
+
+	if st, err := CountPool(ctx, db, pool); err != nil || st.Free != 2 {
+		t.Fatalf("campaign pool after the sweep: %+v, %v", st, err)
+	}
+
+	// a campaign may not spend the PRO pool
+	if _, err := Gift(ctx, db, PoolPro, chatFree, now, "test", false); !errors.Is(err, ErrBadPool) {
+		t.Fatalf("gift from the PRO pool: %v", err)
+	}
+
+	// dry run: the answer of a real run, nothing written
+	g, err := Gift(ctx, db, pool, chatFree, now, "test", true)
+	if err != nil || g.BrigadeID != free || g.Deleted || g.Card.Link == "" {
+		t.Fatalf("dry gift: %+v, %v", g, err)
+	}
+
+	if _, ok, _ := ForBrigade(ctx, db, free); ok {
+		t.Fatal("dry run gave a card")
+	}
+
+	var pushes int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM head.push_messages WHERE brigade_id = $1", free).Scan(&pushes); err != nil || pushes != 0 {
+		t.Fatalf("dry run queued %d pushes, %v", pushes, err)
+	}
+
+	// the real thing: card, push pro.card_gift with the link, journal
+	g, err = Gift(ctx, db, pool, chatFree, now, "test", false)
+	if err != nil || g.BrigadeID != free || g.Card.Pool != pool {
+		t.Fatalf("gift: %+v, %v", g, err)
+	}
+
+	var url string
+	if err := db.QueryRow(ctx, "SELECT vars->>'card_url' FROM head.push_messages WHERE brigade_id = $1 AND event_type = $2", free, EventCardGift).Scan(&url); err != nil || url != g.Card.Link {
+		t.Fatalf("gift push: %q, %v", url, err)
+	}
+
+	// the same chat again: refused, across pools too
+	if _, err := Gift(ctx, db, pool, chatFree, now, "test", false); !errors.Is(err, ErrHasCard) {
+		t.Fatalf("second gift to the same chat: %v", err)
+	}
+
+	// a chat the ministry does not know
+	if _, err := Gift(ctx, db, pool, chatUnknown, now, "test", false); !errors.Is(err, ErrNoBrigade) {
+		t.Fatalf("gift to an unknown chat: %v", err)
+	}
+
+	// several brigades of one chat: the live one wins over the older deleted one
+	g, err = Gift(ctx, db, pool, chatVIP, now, "test", false)
+	if err != nil || g.BrigadeID != vipNew || g.Deleted {
+		t.Fatalf("gift to a chat with two brigades: %+v, %v", g, err)
+	}
+
+	// the pool is spent; the PRO brigade had nothing to do with it
+	if _, err := Gift(ctx, db, pool, chatPaid, now, "test", false); !errors.Is(err, ErrPoolEmpty) {
+		t.Fatalf("gift from a spent pool: %v", err)
+	}
+
+	pools, err := Pools(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var found bool
+	for _, p := range pools {
+		if p.Pool == pool {
+			found = true
+			if p.Free != 0 || p.Given != 2 {
+				t.Fatalf("pool stats: %+v", p)
+			}
+		}
+	}
+
+	if !found {
+		t.Fatalf("pool %q missing from %+v", pool, pools)
+	}
+
+	if cards, err := List(ctx, db, "given", pool, 10); err != nil || len(cards) != 2 {
+		t.Fatalf("list of the pool: %d, %v", len(cards), err)
 	}
 }

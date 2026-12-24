@@ -1,15 +1,22 @@
 // Package procards hands out Generator Card gift links (RuDo Pay, see
-// embassy-tgbot/context/CARDS.md) to paid PRO brigadiers.
+// embassy-tgbot/context/CARDS.md) to paid PRO brigadiers and, by hand, to
+// lists of Telegram ids.
 //
-// The pool is the provider's CSV export (columns id, url, ...), imported with
-// proctl card -import into head.pro_cards. A brigade gets one link, once, when
-// it becomes paid PRO: protrial hands it out in the claim transaction of a VIP
+// A pool is the provider's CSV export (columns id, url, ...), imported with
+// proctl card -import into head.pro_cards. The PRO pool (pool 'pro', patch
+// 030) serves the PRO hand-out: a brigade gets one link, once, when it
+// becomes paid PRO: protrial hands it out in the claim transaction of a VIP
 // upgrade, ckpro sweeps every other brigade in state paid (manual proon after
 // a payment, a trial that was paid for). The link goes to the brigadier's chat
 // as the push pro.card (stage push_pro_card in the PRO flow) through the push
 // variable card_url; the row is marked given (active = false, brigade_id,
 // telegram_id, given_at) in the same transaction, so a link never leaves the
 // pool twice. One link per chat as well: the provider keys its gift per user.
+//
+// Any other pool is a hand campaign (proctl card -import -pool <name>, then
+// proctl card -gift): a link per Telegram id of the list, delivered as the
+// push pro.card_gift (stage push_pro_card_gift) to the chat's brigade. The
+// sweep never touches such a pool, and a campaign never spends the PRO stock.
 package procards
 
 import (
@@ -29,12 +36,19 @@ import (
 )
 
 const (
-	// EventCard is the push event; the bot renders stage push_pro_card.
+	// EventCard is the push event of the PRO hand-out; the bot renders stage push_pro_card.
 	EventCard = "pro.card"
-	// ActionCard is the journal event_name in brigadier_pro_actions.
+	// EventCardGift is the push event of a hand campaign (stage push_pro_card_gift).
+	// The pro. prefix is routing, not meaning: readpush resolves pro.* pushes
+	// through all three chat tables, and the bot looks pro.* stages up in the
+	// PRO flow, where push_pro_card lives too.
+	EventCardGift = "pro.card_gift"
+	// ActionCard is the journal event_name in brigadier_pro_actions, for both.
 	ActionCard = "card"
 	// VarCardURL is the push variable that carries the link ({{card_url}}).
 	VarCardURL = "card_url"
+	// PoolPro is the pool of the PRO hand-out; every other pool is a campaign.
+	PoolPro = "pro"
 )
 
 var (
@@ -42,8 +56,10 @@ var (
 	ErrHasCard     = errors.New("brigade already has a card")
 	ErrChatHasCard = errors.New("chat already got a card")
 	ErrNoChat      = errors.New("brigade has no telegram chat")
+	ErrNoBrigade   = errors.New("no brigade of this chat in the ministry")
 	ErrNotFree     = errors.New("card is not in the pool")
 	ErrBadCSV      = errors.New("bad csv")
+	ErrBadPool     = errors.New("bad pool name")
 )
 
 // Card is one row of head.pro_cards.
@@ -51,6 +67,7 @@ type Card struct {
 	CardID     int64
 	GiftID     string
 	Link       string
+	Pool       string
 	Batch      string
 	Note       string
 	Active     bool
@@ -85,9 +102,23 @@ type ImportStats struct {
 	Duplicates int // links the table already had
 }
 
-// Stats counts the pool.
+// Stats counts one pool.
 type Stats struct {
 	Free, Given, Disabled int
+}
+
+// PoolStats is one row of Pools.
+type PoolStats struct {
+	Pool string
+	Stats
+}
+
+// GiftResult is what Gift did (or, on a dry run, would do) for one chat.
+type GiftResult struct {
+	Card      Card
+	BrigadeID uuid.UUID
+	Brigadier string // the brigade's name, for the operator's eyes
+	Deleted   bool   // the chat's only brigades are deleted: the push still reaches the chat
 }
 
 // SweepResult is what one ckpro sweep did.
@@ -100,22 +131,22 @@ type SweepResult struct {
 
 const (
 	sqlInsert = `
-INSERT INTO head.pro_cards (gift_id, link, batch)
-VALUES ($1, $2, $3)
+INSERT INTO head.pro_cards (gift_id, link, pool, batch)
+VALUES ($1, $2, $3, $4)
 ON CONFLICT (link) DO NOTHING
 `
 	sqlCardOfBrigade = `
-SELECT card_id, gift_id, link, batch, note, active, imported_at, brigade_id, telegram_id, given_at
+SELECT card_id, gift_id, link, pool, batch, note, active, imported_at, brigade_id, telegram_id, given_at
 FROM head.pro_cards
 WHERE brigade_id = $1
 `
 	sqlCardOfChat = `
-SELECT card_id FROM head.pro_cards WHERE telegram_id = $1 LIMIT 1
+SELECT card_id, given_at FROM head.pro_cards WHERE telegram_id = $1 LIMIT 1
 `
 	sqlPickFree = `
-SELECT card_id, gift_id, link, batch
+SELECT card_id, gift_id, link, pool, batch
 FROM head.pro_cards
-WHERE active AND brigade_id IS NULL
+WHERE active AND brigade_id IS NULL AND pool = $1
 ORDER BY card_id
 FOR UPDATE SKIP LOCKED
 LIMIT 1
@@ -140,13 +171,44 @@ SELECT
 	count(*) FILTER (WHERE brigade_id IS NOT NULL),
 	count(*) FILTER (WHERE NOT active AND brigade_id IS NULL)
 FROM head.pro_cards
+WHERE pool = $1
+`
+	sqlPools = `
+SELECT
+	pool,
+	count(*) FILTER (WHERE active AND brigade_id IS NULL),
+	count(*) FILTER (WHERE brigade_id IS NOT NULL),
+	count(*) FILTER (WHERE NOT active AND brigade_id IS NULL)
+FROM head.pro_cards
+GROUP BY pool
+ORDER BY (pool = 'pro') DESC, pool
 `
 	sqlList = `
-SELECT card_id, gift_id, link, batch, note, active, imported_at, brigade_id, telegram_id, given_at
+SELECT card_id, gift_id, link, pool, batch, note, active, imported_at, brigade_id, telegram_id, given_at
 FROM head.pro_cards
 WHERE ($1 = '' OR ($1 = 'free' AND active AND brigade_id IS NULL) OR ($1 = 'given' AND brigade_id IS NOT NULL) OR ($1 = 'disabled' AND NOT active AND brigade_id IS NULL))
+  AND ($3 = '' OR pool = $3)
 ORDER BY card_id
 LIMIT $2
+`
+	// The brigade a hand campaign sends to: the chat's live brigade with the
+	// newest chat record (a person may own several brigades, and a deleted one
+	// may be re-created); only when every brigade of the chat is deleted, the
+	// newest deleted one, since readpush delivers to the chat regardless.
+	sqlBrigadeOfChat = `
+SELECT t.brigade_id, b.brigadier, d.brigade_id IS NOT NULL
+FROM (
+	SELECT brigade_id, telegram_id, update_time FROM head.pro_telegram_ids
+	UNION ALL
+	SELECT brigade_id, telegram_id, update_time FROM head.vip_telegram_ids
+	UNION ALL
+	SELECT brigade_id, telegram_id, update_time FROM head.free_telegram_ids
+) t
+JOIN head.brigadiers b ON b.brigade_id = t.brigade_id
+LEFT JOIN head.deleted_brigadiers d ON d.brigade_id = t.brigade_id
+WHERE t.telegram_id = $1
+ORDER BY (d.brigade_id IS NULL) DESC, t.update_time DESC
+LIMIT 1
 `
 	sqlDisable = `
 UPDATE head.pro_cards
@@ -277,10 +339,30 @@ func isLink(s string) bool {
 	return strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://")
 }
 
+// ValidPool: a pool name is one word of letters, digits, '-', '_' and '.'.
+func ValidPool(pool string) bool {
+	if pool == "" || len(pool) > 64 {
+		return false
+	}
+
+	for _, r := range pool {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
+		default:
+			return false
+		}
+	}
+
+	return true
+}
+
 // Import adds the links to the pool; a link the table already holds is left
-// as it is (given or not) and counted as a duplicate.
-func Import(ctx context.Context, db *pgxpool.Pool, rows []ImportRow, batch string) (ImportStats, error) {
+// as it is (given or not, whatever its pool) and counted as a duplicate.
+func Import(ctx context.Context, db *pgxpool.Pool, rows []ImportRow, pool, batch string) (ImportStats, error) {
 	st := ImportStats{Read: len(rows)}
+	if !ValidPool(pool) {
+		return st, fmt.Errorf("%w: %q", ErrBadPool, pool)
+	}
 
 	tx, err := db.Begin(ctx)
 	if err != nil {
@@ -289,7 +371,7 @@ func Import(ctx context.Context, db *pgxpool.Pool, rows []ImportRow, batch strin
 	defer tx.Rollback(ctx)
 
 	for _, r := range rows {
-		tag, err := tx.Exec(ctx, sqlInsert, r.GiftID, r.Link, batch)
+		tag, err := tx.Exec(ctx, sqlInsert, r.GiftID, r.Link, pool, batch)
 		if err != nil {
 			return st, fmt.Errorf("insert: %w", err)
 		}
@@ -308,14 +390,18 @@ func Import(ctx context.Context, db *pgxpool.Pool, rows []ImportRow, batch strin
 	return st, nil
 }
 
-// Give hands one free card to the brigade inside the caller's transaction:
-// marks it given, queues the push pro.card with card_url to the chat and
-// journals it. Refuses with ErrHasCard / ErrChatHasCard when the brigade or the
-// chat already got one (the chat case is journaled, so a sweep never retries
-// it), with ErrPoolEmpty when nothing is left (not journaled: retried once the
-// pool is refilled). None of the refusals fails a statement, so the
-// transaction stays usable.
+// Give hands one free card of the PRO pool to the brigade inside the caller's
+// transaction: marks it given, queues the push pro.card with card_url to the
+// chat and journals it. Refuses with ErrHasCard / ErrChatHasCard when the
+// brigade or the chat already got one (the chat case is journaled, so a sweep
+// never retries it), with ErrPoolEmpty when nothing is left (not journaled:
+// retried once the pool is refilled). None of the refusals fails a statement,
+// so the transaction stays usable.
 func Give(ctx context.Context, tx pgx.Tx, brigadeID uuid.UUID, telegramID int64, now time.Time, info string) (Card, error) {
+	return give(ctx, tx, PoolPro, EventCard, brigadeID, telegramID, now, info)
+}
+
+func give(ctx context.Context, tx pgx.Tx, pool, event string, brigadeID uuid.UUID, telegramID int64, now time.Time, info string) (Card, error) {
 	if telegramID == 0 {
 		return Card{}, ErrNoChat
 	}
@@ -326,9 +412,12 @@ func Give(ctx context.Context, tx pgx.Tx, brigadeID uuid.UUID, telegramID int64,
 		return c, ErrHasCard
 	}
 
-	var other int64
+	var (
+		other   int64
+		givenAt pgtype.Timestamp
+	)
 
-	err := tx.QueryRow(ctx, sqlCardOfChat, telegramID).Scan(&other)
+	err := tx.QueryRow(ctx, sqlCardOfChat, telegramID).Scan(&other, &givenAt)
 	switch {
 	case err == nil:
 		if _, err := tx.Exec(ctx, sqlAddAction, brigadeID, ActionCard,
@@ -336,7 +425,7 @@ func Give(ctx context.Context, tx pgx.Tx, brigadeID uuid.UUID, telegramID int64,
 			return Card{}, fmt.Errorf("journal skip: %w", err)
 		}
 
-		return Card{CardID: other}, ErrChatHasCard
+		return Card{CardID: other, GivenAt: givenAt}, ErrChatHasCard
 	case errors.Is(err, pgx.ErrNoRows):
 	default:
 		return Card{}, fmt.Errorf("card of chat: %w", err)
@@ -344,7 +433,7 @@ func Give(ctx context.Context, tx pgx.Tx, brigadeID uuid.UUID, telegramID int64,
 
 	var c Card
 
-	err = tx.QueryRow(ctx, sqlPickFree).Scan(&c.CardID, &c.GiftID, &c.Link, &c.Batch)
+	err = tx.QueryRow(ctx, sqlPickFree, pool).Scan(&c.CardID, &c.GiftID, &c.Link, &c.Pool, &c.Batch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Card{}, ErrPoolEmpty
 	}
@@ -357,12 +446,12 @@ func Give(ctx context.Context, tx pgx.Tx, brigadeID uuid.UUID, telegramID int64,
 		return Card{}, fmt.Errorf("mark given: %w", err)
 	}
 
-	if _, err := tx.Exec(ctx, sqlQueuePush, brigadeID, EventCard, map[string]string{VarCardURL: c.Link}); err != nil {
+	if _, err := tx.Exec(ctx, sqlQueuePush, brigadeID, event, map[string]string{VarCardURL: c.Link}); err != nil {
 		return Card{}, fmt.Errorf("queue push: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx, sqlAddAction, brigadeID, ActionCard,
-		fmt.Sprintf("card %d batch %q given to chat %d (%s)", c.CardID, c.Batch, telegramID, info)); err != nil {
+		fmt.Sprintf("card %d pool %q batch %q given to chat %d (%s)", c.CardID, c.Pool, c.Batch, telegramID, info)); err != nil {
 		return Card{}, fmt.Errorf("journal: %w", err)
 	}
 
@@ -398,6 +487,57 @@ func GiveToBrigade(ctx context.Context, db *pgxpool.Pool, brigadeID uuid.UUID, n
 	}
 
 	return c, err
+}
+
+// Gift hands one card of a campaign pool to the brigade of a (covered)
+// Telegram id, in its own transaction: the chat's brigade is looked up in the
+// three chat tables, the card is marked given, the push pro.card_gift with
+// card_url is queued and the journal written, like Give. ErrNoBrigade when the
+// ministry knows no brigade of the chat (the person never started the bot, or
+// registered before the chat ids were kept), ErrChatHasCard / ErrHasCard when
+// the chat already got a card from any pool (the chat case is journaled),
+// ErrPoolEmpty when the pool is spent, ErrBadPool for the PRO pool, which a
+// campaign may not spend. With dry everything is done and rolled back, so the
+// result says what a real run would do and nothing is written.
+func Gift(ctx context.Context, db *pgxpool.Pool, pool string, telegramID int64, now time.Time, info string, dry bool) (GiftResult, error) {
+	var res GiftResult
+
+	if !ValidPool(pool) || pool == PoolPro {
+		return res, fmt.Errorf("%w: %q (a campaign needs its own pool, not %q)", ErrBadPool, pool, PoolPro)
+	}
+
+	if telegramID == 0 {
+		return res, ErrNoChat
+	}
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return res, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	err = tx.QueryRow(ctx, sqlBrigadeOfChat, telegramID).Scan(&res.BrigadeID, &res.Brigadier, &res.Deleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return res, ErrNoBrigade
+	}
+	if err != nil {
+		return res, fmt.Errorf("brigade of chat: %w", err)
+	}
+
+	res.Card, err = give(ctx, tx, pool, EventCardGift, res.BrigadeID, telegramID, now, info)
+	if err != nil && !errors.Is(err, ErrChatHasCard) {
+		return res, err
+	}
+
+	if dry {
+		return res, err
+	}
+
+	if cerr := tx.Commit(ctx); cerr != nil {
+		return res, fmt.Errorf("commit: %w", cerr)
+	}
+
+	return res, err
 }
 
 // ChatOf is the (covered) Telegram id and language a pro.* push would go to.
@@ -492,19 +632,40 @@ func Sweep(ctx context.Context, db *pgxpool.Pool, now time.Time, max int) (Sweep
 	return res, nil
 }
 
-// Count sizes the pool.
+// Count sizes the PRO pool (the sweep's stock).
 func Count(ctx context.Context, db *pgxpool.Pool) (Stats, error) {
+	return CountPool(ctx, db, PoolPro)
+}
+
+// CountPool sizes one pool.
+func CountPool(ctx context.Context, db *pgxpool.Pool, pool string) (Stats, error) {
 	var st Stats
-	if err := db.QueryRow(ctx, sqlStats).Scan(&st.Free, &st.Given, &st.Disabled); err != nil {
+	if err := db.QueryRow(ctx, sqlStats, pool).Scan(&st.Free, &st.Given, &st.Disabled); err != nil {
 		return st, fmt.Errorf("stats: %w", err)
 	}
 
 	return st, nil
 }
 
-// List returns cards by status ("" = all, "free", "given", "disabled").
-func List(ctx context.Context, db *pgxpool.Pool, status string, limit int) ([]Card, error) {
-	rows, err := db.Query(ctx, sqlList, status, limit)
+// Pools sizes every pool, the PRO pool first.
+func Pools(ctx context.Context, db *pgxpool.Pool) ([]PoolStats, error) {
+	rows, err := db.Query(ctx, sqlPools)
+	if err != nil {
+		return nil, fmt.Errorf("pools: %w", err)
+	}
+
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (PoolStats, error) {
+		var p PoolStats
+		err := row.Scan(&p.Pool, &p.Free, &p.Given, &p.Disabled)
+
+		return p, err
+	})
+}
+
+// List returns cards by status ("" = all, "free", "given", "disabled") and
+// pool ("" = every pool).
+func List(ctx context.Context, db *pgxpool.Pool, status, pool string, limit int) ([]Card, error) {
+	rows, err := db.Query(ctx, sqlList, status, limit, pool)
 	if err != nil {
 		return nil, fmt.Errorf("list: %w", err)
 	}
@@ -555,7 +716,7 @@ type scanner interface {
 
 func scanCard(row scanner) (Card, error) {
 	var c Card
-	err := row.Scan(&c.CardID, &c.GiftID, &c.Link, &c.Batch, &c.Note, &c.Active, &c.ImportedAt, &c.BrigadeID, &c.TelegramID, &c.GivenAt)
+	err := row.Scan(&c.CardID, &c.GiftID, &c.Link, &c.Pool, &c.Batch, &c.Note, &c.Active, &c.ImportedAt, &c.BrigadeID, &c.TelegramID, &c.GivenAt)
 
 	return c, err
 }

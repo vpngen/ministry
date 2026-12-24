@@ -161,7 +161,7 @@ func TestClaimDB(t *testing.T) {
 	batch := "test-" + uuid.NewString()[:8]
 	cardLink := "https://t.me/cards?start=" + batch
 	t.Cleanup(func() { db.Exec(ctx, "DELETE FROM head.pro_cards WHERE batch = $1", batch) })
-	if _, err := procards.Import(ctx, db, []procards.ImportRow{{Link: cardLink}}, batch); err != nil {
+	if _, err := procards.Import(ctx, db, []procards.ImportRow{{Link: cardLink}}, procards.PoolPro, batch); err != nil {
 		t.Fatalf("card pool: %v", err)
 	}
 

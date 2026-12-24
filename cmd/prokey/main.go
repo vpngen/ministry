@@ -8,10 +8,13 @@
 //
 // The chat must own the brigade (head.pro_telegram_ids, covered id); without
 // -bid the chat's only PRO brigade is taken. An extra key needs state paid or
-// trial (trial: free, within PRO_TRIAL_MAX_BASIC / _UNLIM per kind beyond
-// the included set, decision 39), at most one request per
-// PRO_KEY_ISSUE_MINUTES and PRO_KEY_ISSUES_PER_DAY per brigade, and the cap of
-// internal/prokeys. The included set (PRO_INCLUDED_KEYS keys of
+// trial, within the cap of the kind: a trial holds at most PRO_TRIAL_MAX_BASIC
+// / _UNLIM keys per kind beyond the included set, free (decision 39); a paid
+// brigade (a VIP upgrade too) at most PRO_PAID_MAX_BASIC / _UNLIM keys per
+// kind in all, the included set counted (Yusup, 2026-12-24: 200 and 200).
+// The request rate limits PRO_KEY_ISSUE_MINUTES and PRO_KEY_ISSUES_PER_DAY
+// are off by default since 2026-12-24 (0; a value turns them on again), and
+// the cap of internal/prokeys applies. The included set (PRO_INCLUDED_KEYS keys of
 // PRO_INCLUDED_KIND, Unlim by Nataliia's decision of 2026-12-19) is issued
 // once per brigade in state trial or paid, journal event keys_included, so a
 // retry never doubles it. Keys are created through the billing admin API
@@ -24,9 +27,9 @@
 //	prokey -node -realm <realm id> -j   < {"brigade_id":"<brigade id>","kind":"basic|unlim","request_id":"<id>"}
 //
 // No chat identity: the brigade must live in the realm bound to the node's SSH
-// key (the forced command's argument), extra keys only (state paid), the same
-// per-brigade limits plus PRO_KEY_REALM_PER_HOUR for all brigades of the node
-// together; the billing user is found by the brigade's own user id
+// key (the forced command's argument), extra keys only (state paid or trial),
+// the same per-brigade caps and limits plus PRO_KEY_REALM_PER_HOUR for all
+// brigades of the node together; the billing user is found by the brigade's own user id
 // (prokeys.IssueKeyForBrigade), so no Telegram id travels. The brigade id is
 // the real one (the node helper takes it from the brigade's unix user), the
 // answer prints it obfuscated as everywhere. Nothing the node sends is ever
@@ -55,12 +58,14 @@ import (
 
 const (
 	defaultDatabaseURL   = "postgresql:///vgdept"
-	defaultIncludedKeys  = 3  // PRO_INCLUDED_KEYS, decision 24
-	defaultIssueMinutes  = 10 // PRO_KEY_ISSUE_MINUTES: one extra-key request per brigade per this interval
-	defaultIssuesPerDay  = 5  // PRO_KEY_ISSUES_PER_DAY: extra-key requests per brigade per 24 h
-	defaultRealmPerHour  = 30 // PRO_KEY_REALM_PER_HOUR: node mode, extra-key requests of all brigades of one node per hour (0 = off)
-	defaultTrialMaxBasic = 20 // PRO_TRIAL_MAX_BASIC: Basic keys beyond the included set a trial may hold (decision 39; 0 = none in trial)
-	defaultTrialMaxUnlim = 20 // PRO_TRIAL_MAX_UNLIM: the same for Unlim
+	defaultIncludedKeys  = 3   // PRO_INCLUDED_KEYS, decision 24
+	defaultIssueMinutes  = 0   // PRO_KEY_ISSUE_MINUTES: one extra-key request per brigade per this interval; 0 = off (Yusup, 2026-12-24: the caps per kind bound a brigade instead)
+	defaultIssuesPerDay  = 0   // PRO_KEY_ISSUES_PER_DAY: extra-key requests per brigade per 24 h; 0 = off (same decision)
+	defaultRealmPerHour  = 300 // PRO_KEY_REALM_PER_HOUR: node mode, extra-key requests of all brigades of one node per hour (0 = off); a backstop against a stolen node key, far above honest use
+	defaultTrialMaxBasic = 20  // PRO_TRIAL_MAX_BASIC: Basic keys beyond the included set a trial may hold (decision 39; 0 = none in trial)
+	defaultTrialMaxUnlim = 20  // PRO_TRIAL_MAX_UNLIM: the same for Unlim
+	defaultPaidMaxBasic  = 200 // PRO_PAID_MAX_BASIC: Basic keys a paid brigade may hold in all, the included set counted (Yusup, 2026-12-24; 0 = no extra keys)
+	defaultPaidMaxUnlim  = 200 // PRO_PAID_MAX_UNLIM: the same for Unlim
 	defaultLogTag        = "prokey"
 )
 
@@ -139,6 +144,8 @@ type config struct {
 	realmPerHour  int // node mode only
 	trialMaxBasic int // extra Basic keys a trial may hold, free (decision 39)
 	trialMaxUnlim int // extra Unlim keys a trial may hold, free
+	paidMaxBasic  int // Basic keys a paid brigade may hold in all (2026-12-24)
+	paidMaxUnlim  int // Unlim keys a paid brigade may hold in all
 }
 
 func main() {
@@ -286,7 +293,8 @@ func parseArgs() (args, error) {
 func readConfigs() (config, error) {
 	cfg := config{dbURL: os.Getenv("DB_URL"), included: defaultIncludedKeys, includedKind: partner.KindUnlim,
 		issueEvery: defaultIssueMinutes * time.Minute, issuesPerDay: defaultIssuesPerDay, realmPerHour: defaultRealmPerHour,
-		trialMaxBasic: defaultTrialMaxBasic, trialMaxUnlim: defaultTrialMaxUnlim}
+		trialMaxBasic: defaultTrialMaxBasic, trialMaxUnlim: defaultTrialMaxUnlim,
+		paidMaxBasic: defaultPaidMaxBasic, paidMaxUnlim: defaultPaidMaxUnlim}
 	if cfg.dbURL == "" {
 		cfg.dbURL = defaultDatabaseURL
 	}
@@ -304,10 +312,12 @@ func readConfigs() (config, error) {
 		min  int
 	}{
 		{"PRO_INCLUDED_KEYS", &cfg.included, 0},
-		{"PRO_KEY_ISSUES_PER_DAY", &cfg.issuesPerDay, 1},
+		{"PRO_KEY_ISSUES_PER_DAY", &cfg.issuesPerDay, 0},
 		{"PRO_KEY_REALM_PER_HOUR", &cfg.realmPerHour, 0},
 		{"PRO_TRIAL_MAX_BASIC", &cfg.trialMaxBasic, 0},
 		{"PRO_TRIAL_MAX_UNLIM", &cfg.trialMaxUnlim, 0},
+		{"PRO_PAID_MAX_BASIC", &cfg.paidMaxBasic, 0},
+		{"PRO_PAID_MAX_UNLIM", &cfg.paidMaxUnlim, 0},
 	} {
 		v := strings.TrimSpace(os.Getenv(k.name))
 		if v == "" {

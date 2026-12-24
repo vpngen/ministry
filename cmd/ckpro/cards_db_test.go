@@ -18,7 +18,7 @@ func TestGiveCardsStep(t *testing.T) {
 
 	t.Cleanup(func() { db.Exec(ctx, "DELETE FROM head.pro_cards WHERE batch = $1", batch) })
 
-	if _, err := procards.Import(ctx, db, []procards.ImportRow{{Link: "https://t.me/cards?start=" + batch}}, batch); err != nil {
+	if _, err := procards.Import(ctx, db, []procards.ImportRow{{Link: "https://t.me/cards?start=" + batch}}, procards.PoolPro, batch); err != nil {
 		t.Fatal(err)
 	}
 

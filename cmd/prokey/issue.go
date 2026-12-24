@@ -123,13 +123,19 @@ func resolveBrigade(ctx context.Context, db *pgxpool.Pool, cfg config, a args) (
 	}
 }
 
-// extraKey: one more key for an active brigade, within the request limits.
-// Paid: billed by the day from the invoice. Trial: free, within the per-kind
-// trial cap (decision 39: the guide tells brigadiers to hand out test keys;
-// the cap bounds what one trial costs us at the partner).
+// extraKey: one more key for an active brigade, within the cap of the kind
+// and the request limits. Paid: billed by the day from the invoice, at most
+// PRO_PAID_MAX_* keys of the kind in all (2026-12-24: 200 and 200; the cap
+// bounds what a leaked keydesk token or a runaway brigadier can cost). Trial:
+// free, within the per-kind trial cap (decision 39: the guide tells
+// brigadiers to hand out test keys; the cap bounds what one trial costs us at
+// the partner).
 func extraKey(ctx context.Context, db *pgxpool.Pool, p prokeys.Partner, cfg config, a args, id uuid.UUID, out, state string, now time.Time) answer {
 	switch state {
 	case "paid":
+		if answ, capped := paidCapped(ctx, db, cfg, a.kind, id, out); capped {
+			return answ
+		}
 	case "trial":
 		if answ, capped := trialCapped(ctx, db, cfg, a.kind, id, out); capped {
 			return answ
@@ -194,12 +200,32 @@ func trialLimit(cfg config, kind string, active int) (extra, max int) {
 	return extra, max
 }
 
-// trialCapped answers 423 cap_reached when a trial brigade holds its cap of
-// the kind already (a cap of 0 closes the kind in trial); the count is the
-// synced partner list, refreshed by every issue and by ckpro.
-func trialCapped(ctx context.Context, db *pgxpool.Pool, cfg config, kind string, id uuid.UUID, out string) (answer, bool) {
+// paidLimit: how many keys of the kind a paid brigade may hold in all; the
+// included set counts, it is of one of the kinds like any other key.
+func paidLimit(cfg config, kind string) int {
+	if kind == partner.KindUnlim {
+		return cfg.paidMaxUnlim
+	}
+
+	return cfg.paidMaxBasic
+}
+
+// activeKind counts the brigade's active partner keys of the kind, as last
+// synced from the partner (refreshed by every issue and by ckpro).
+func activeKind(ctx context.Context, db *pgxpool.Pool, id uuid.UUID, kind string) (int, error) {
 	var active int
 	if err := db.QueryRow(ctx, sqlActiveKindCount, id, kind).Scan(&active); err != nil {
+		return 0, err
+	}
+
+	return active, nil
+}
+
+// trialCapped answers 423 cap_reached when a trial brigade holds its cap of
+// the kind already (a cap of 0 closes the kind in trial).
+func trialCapped(ctx context.Context, db *pgxpool.Pool, cfg config, kind string, id uuid.UUID, out string) (answer, bool) {
+	active, err := activeKind(ctx, db, id, kind)
+	if err != nil {
 		return answer{Code: 500, Status: statusError, BrigadeID: out, Message: "count keys: " + err.Error()}, true
 	}
 
@@ -210,6 +236,24 @@ func trialCapped(ctx context.Context, db *pgxpool.Pool, cfg config, kind string,
 
 	return answer{Code: 423, Status: statusCapReached, BrigadeID: out, Kind: kind, Active: active, Max: max,
 		Message: fmt.Sprintf("a trial may hold %d extra %s keys, this brigade has %d", max, kind, extra)}, true
+}
+
+// paidCapped answers 423 cap_reached when a paid brigade holds PRO_PAID_MAX_*
+// keys of the kind already, the included set counted (a cap of 0 closes the
+// kind). The same answer as in trial, so the web and the bot show one dialog.
+func paidCapped(ctx context.Context, db *pgxpool.Pool, cfg config, kind string, id uuid.UUID, out string) (answer, bool) {
+	active, err := activeKind(ctx, db, id, kind)
+	if err != nil {
+		return answer{Code: 500, Status: statusError, BrigadeID: out, Message: "count keys: " + err.Error()}, true
+	}
+
+	max := paidLimit(cfg, kind)
+	if active < max {
+		return answer{}, false
+	}
+
+	return answer{Code: 423, Status: statusCapReached, BrigadeID: out, Kind: kind, Active: active, Max: max,
+		Message: fmt.Sprintf("a paid brigade may hold %d %s keys, this brigade has %d", max, kind, active)}, true
 }
 
 // rateLimited: PRO_KEY_ISSUES_PER_DAY requests per 24 h and one per

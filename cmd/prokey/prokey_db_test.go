@@ -72,7 +72,8 @@ func TestProkey(t *testing.T) {
 	now := time.Now().UTC()
 
 	f := prokeystest.New(basic, unlim).AdminStyle()
-	cfg := config{obfsUUID: f.Cfg.ObfsUUID, included: 3, includedKind: partner.KindUnlim, issueEvery: 10 * time.Minute, issuesPerDay: 5}
+	cfg := config{obfsUUID: f.Cfg.ObfsUUID, included: 3, includedKind: partner.KindUnlim, issueEvery: 10 * time.Minute, issuesPerDay: 5,
+		paidMaxBasic: 200, paidMaxUnlim: 200}
 
 	const (
 		tgidTrial int64 = 24537000000001 // covered ids, as the bot sends them
@@ -130,18 +131,43 @@ func TestProkey(t *testing.T) {
 		t.Fatalf("daily cap: %+v", answ)
 	}
 
+	// the paid cap of the kind (2026-12-24): four Unlim at the partner against a cap of
+	// four, refused before any limit and before the partner; Basic is still open
+	capped := cfg
+	capped.paidMaxUnlim = 4
+	a.request = "r-6b"
+	issuedBefore := len(f.Issued)
+	if answ := run(ctx, db, f, capped, a, now.Add(25*time.Hour)); answ.Code != 423 || answ.Status != statusCapReached || answ.Max != 4 || answ.Active != 4 || answ.Kind != partner.KindUnlim || len(f.Issued) != issuedBefore || !contains(answ.Message, "paid brigade") {
+		t.Fatalf("paid cap: %+v %v", answ, f.Issued)
+	}
+
+	a.kind = partner.KindBasic
+	if answ := run(ctx, db, f, capped, a, now.Add(25*time.Hour)); answ.Code != 200 || answ.Status != statusIssued {
+		t.Fatalf("basic under the paid cap: %+v", answ)
+	}
+
+	// the rate limits off (the default since 2026-12-24): a second request right away goes through
+	open := capped
+	open.issueEvery, open.issuesPerDay = 0, 0
+	a.request = "r-6c"
+	if answ := run(ctx, db, f, open, a, now.Add(25*time.Hour)); answ.Code != 200 || answ.Status != statusIssued {
+		t.Fatalf("no interval: %+v", answ)
+	}
+
 	// a Telegram id on a foreign billing user: refused before anything is created
 	a = base
 	a.request = "r-7"
 	a.tg = "1003"
-	issuedBefore := len(f.Issued)
+	a.kind = partner.KindUnlim
+	issuedBefore = len(f.Issued)
 	if answ := run(ctx, db, f, cfg, a, now.Add(48*time.Hour)); answ.Code != 422 || answ.Status != statusBillingMismatch || len(f.Issued) != issuedBefore {
 		t.Fatalf("mismatch: %+v", answ)
 	}
 
-	// trial brigade: no extra keys, but the included set
+	// trial brigade: this config has no trial caps, so a cap of 0 closes the kind
+	// (decision 39); the included set is still issued
 	a = args{tgid: tgidTrial, tg: "1001", bid: cfg.obfuscate(trial), kind: partner.KindBasic, request: "t-1"}
-	if answ := run(ctx, db, f, cfg, a, now); answ.Code != 409 || answ.Status != statusNotPaid {
+	if answ := run(ctx, db, f, cfg, a, now); answ.Code != 423 || answ.Status != statusCapReached || answ.Max != 0 {
 		t.Fatalf("extra key in trial: %+v", answ)
 	}
 
@@ -210,7 +236,7 @@ func testRealm(t *testing.T, db *pgxpool.Pool) uuid.UUID {
 	ctx := context.Background()
 	id := uuid.New()
 
-	if _, err := db.Exec(ctx, "INSERT INTO head.realms (realm_id, realm_name, control_ip, is_active) VALUES ($1, $2, $3, true)",
+	if _, err := db.Exec(ctx, "INSERT INTO head.realms (realm_id, realm_name, control_ip, is_active, open_for_regs) VALUES ($1, $2, $3, true, true)",
 		id, "test-"+id.String()[:8], fmt.Sprintf("10.255.%d.%d", id[0], id[1])); err != nil {
 		t.Fatalf("realm fixture: %s", err)
 	}
@@ -262,7 +288,7 @@ func TestProkeyNode(t *testing.T) {
 	now := time.Now().UTC()
 	f := prokeystest.New(basic, unlim).AdminStyle()
 	cfg := config{obfsUUID: f.Cfg.ObfsUUID, included: 3, includedKind: partner.KindUnlim, issueEvery: 10 * time.Minute, issuesPerDay: 5, realmPerHour: 3,
-		trialMaxBasic: 1, trialMaxUnlim: 20}
+		trialMaxBasic: 1, trialMaxUnlim: 20, paidMaxBasic: 200, paidMaxUnlim: 200}
 
 	realm, other := testRealm(t, db), testRealm(t, db)
 	paid := proBrigade(t, db, "paid", 24537000000011)

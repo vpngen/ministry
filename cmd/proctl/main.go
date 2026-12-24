@@ -11,10 +11,11 @@
 //	proctl prokey -probe (-id <uuid|base32> | -user <partner user id>) [-tg <id>]    print the partner's goods, decoded; -tg checks the Telegram id's billing user; no database
 //	proctl prokey -id <uuid|base32> -link <url> [-kind basic|unlim] [-note <text>]   store a link by hand (no partner)
 //	proctl prostate -id <uuid|base32>                                                show state, keys, claims, card
-//	proctl card -import <csv> [-batch <label>]                                       load Generator Card links (CARDS.md)
-//	proctl card -stats | -list [-status free|given|disabled] [-limit n] [-full]      the pool
-//	proctl card -give -id <uuid|base32>                                              hand a card to a brigade now
-//	proctl card -disable <card_id> [-note <text>]                                    take a free card out of the pool
+//	proctl card -import <csv> [-pool <name>] [-batch <label>]                        load Generator Card links (CARDS.md); pool pro = the PRO hand-out
+//	proctl card -stats | -list [-pool <name>] [-status free|given|disabled] [-limit n] [-full]   the pools
+//	proctl card -give -id <uuid|base32>                                              hand a PRO-pool card to a brigade now
+//	proctl card -gift -pool <name> (-tg <telegram id> | -ids <file>) [-n]            hand campaign cards to a list of Telegram ids (TELEGRAM_ID_COVER)
+//	proctl card -disable <card_id> [-note <text>]                                    take a free card out of its pool
 //
 // Env: DB_URL (default postgresql:///vgdept); the partner knobs of ckpro.env
 // (PRO_PRODUCT_BASIC/UNLIM, OBFS_UUID, VIP_ENDPOINT, PRO_REVOKE_URL, PRO_ISSUE_URL)
@@ -112,10 +113,11 @@ func usage() {
   proctl prokey   -probe (-id <uuid|base32> | -user <partner user id>) [-tg <telegram id>]
   proctl prokey   -id <uuid|base32> -link <url> [-kind basic|unlim] [-note <text>]
   proctl prostate -id <uuid|base32>
-  proctl card     -import <csv> [-batch <label>]
+  proctl card     -import <csv> [-pool <name>] [-batch <label>]
   proctl card     -stats
-  proctl card     -list [-status free|given|disabled] [-limit n] [-full]
+  proctl card     -list [-pool <name>] [-status free|given|disabled] [-limit n] [-full]
   proctl card     -give -id <uuid|base32>
+  proctl card     -gift -pool <name> (-tg <telegram id> | -ids <file>) [-n]
   proctl card     -disable <card_id> [-note <text>]
   proctl invoice  -id <uuid|base32>
   proctl invoice  -paid <invoice_id> [-amount <cents>] [-ref <text>] [-note <text>]

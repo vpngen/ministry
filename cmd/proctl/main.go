@@ -14,7 +14,8 @@
 //	proctl card -import <csv> [-pool <name>] [-batch <label>]                        load Generator Card links (CARDS.md); pool pro = the PRO hand-out
 //	proctl card -stats | -list [-pool <name>] [-status free|given|disabled] [-limit n] [-full]   the pools
 //	proctl card -give -id <uuid|base32>                                              hand a PRO-pool card to a brigade now
-//	proctl card -gift -pool <name> (-tg <telegram id> | -ids <file>) [-n]            hand campaign cards to a list of Telegram ids (TELEGRAM_ID_COVER)
+//	proctl card -gift -pool <name> (-tg <telegram id> | -ids <file>) [-n] [-direct -out <csv>]   campaign cards to a list of Telegram ids (TELEGRAM_ID_COVER)
+//	proctl card -release <card_id>[,...] [-note <text>]                              direct hand-outs the bot could not deliver, back into the pool
 //	proctl card -disable <card_id> [-note <text>]                                    take a free card out of its pool
 //
 // Env: DB_URL (default postgresql:///vgdept); the partner knobs of ckpro.env
@@ -117,7 +118,8 @@ func usage() {
   proctl card     -stats
   proctl card     -list [-pool <name>] [-status free|given|disabled] [-limit n] [-full]
   proctl card     -give -id <uuid|base32>
-  proctl card     -gift -pool <name> (-tg <telegram id> | -ids <file>) [-n]
+  proctl card     -gift -pool <name> (-tg <telegram id> | -ids <file>) [-n] [-direct -out <csv>]
+  proctl card     -release <card_id>[,<card_id>...] [-note <text>]
   proctl card     -disable <card_id> [-note <text>]
   proctl invoice  -id <uuid|base32>
   proctl invoice  -paid <invoice_id> [-amount <cents>] [-ref <text>] [-note <text>]

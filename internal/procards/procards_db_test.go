@@ -386,4 +386,66 @@ func TestGift(t *testing.T) {
 	if cards, err := List(ctx, db, "given", pool, 10); err != nil || len(cards) != 2 {
 		t.Fatalf("list of the pool: %d, %v", len(cards), err)
 	}
+
+	// direct hand-outs: a chat without a brigade, no push, release puts the card back
+	if _, err := Import(ctx, db, []ImportRow{{Link: "https://t.me/cards?start=" + batch + "-g3"}}, pool, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := GiftDirect(ctx, db, PoolPro, chatUnknown, now, "test", false); !errors.Is(err, ErrBadPool) {
+		t.Fatalf("direct from the PRO pool: %v", err)
+	}
+
+	// dry: the card stays free
+	if c, err := GiftDirect(ctx, db, pool, chatUnknown, now, "test", true); err != nil || c.Link == "" || c.Status() != "direct" {
+		t.Fatalf("dry direct: %+v, %v", c, err)
+	}
+
+	if st, _ := CountPool(ctx, db, pool); st.Free != 1 || st.Given != 2 {
+		t.Fatalf("after dry direct: %+v", st)
+	}
+
+	c, err := GiftDirect(ctx, db, pool, chatUnknown, now, "test", false)
+	if err != nil || c.Status() != "direct" || !c.TelegramID.Valid || c.TelegramID.Int64 != chatUnknown {
+		t.Fatalf("direct: %+v, %v", c, err)
+	}
+
+	if st, _ := CountPool(ctx, db, pool); st.Free != 0 || st.Given != 3 || st.Disabled != 0 {
+		t.Fatalf("after direct: %+v", st)
+	}
+
+	if cards, err := List(ctx, db, "direct", pool, 10); err != nil || len(cards) != 1 || cards[0].CardID != c.CardID {
+		t.Fatalf("list direct: %d, %v", len(cards), err)
+	}
+
+	// the same chat again: one card per chat, across the two ways
+	if _, err := GiftDirect(ctx, db, pool, chatUnknown, now, "test", false); !errors.Is(err, ErrChatHasCard) {
+		t.Fatalf("second direct to the same chat: %v", err)
+	}
+
+	if _, err := GiftDirect(ctx, db, pool, chatFree, now, "test", false); !errors.Is(err, ErrChatHasCard) {
+		t.Fatalf("direct to a chat with a pushed card: %v", err)
+	}
+
+	// release: only direct cards go back
+	if err := Release(ctx, db, g.Card.CardID, "x"); !errors.Is(err, ErrNotDirect) {
+		t.Fatalf("release of a brigade card: %v", err)
+	}
+
+	if err := Release(ctx, db, c.CardID, "undelivered"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	if st, _ := CountPool(ctx, db, pool); st.Free != 1 || st.Given != 2 {
+		t.Fatalf("after release: %+v", st)
+	}
+
+	if err := Release(ctx, db, c.CardID, "again"); !errors.Is(err, ErrNotDirect) {
+		t.Fatalf("release twice: %v", err)
+	}
+
+	// and the chat may get one again
+	if c2, err := GiftDirect(ctx, db, pool, chatUnknown, now, "test", false); err != nil || c2.CardID != c.CardID {
+		t.Fatalf("direct after release: %+v, %v", c2, err)
+	}
 }

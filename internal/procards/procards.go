@@ -17,6 +17,10 @@
 // proctl card -gift): a link per Telegram id of the list, delivered as the
 // push pro.card_gift (stage push_pro_card_gift) to the chat's brigade. The
 // sweep never touches such a pool, and a campaign never spends the PRO stock.
+// A chat the ministry has no brigade for can still get a card directly
+// (GiftDirect: marked given on the Telegram id alone, no push; the operator
+// sends the message with the bot token, and Release puts the card back when
+// the bot could not deliver).
 package procards
 
 import (
@@ -58,6 +62,7 @@ var (
 	ErrNoChat      = errors.New("brigade has no telegram chat")
 	ErrNoBrigade   = errors.New("no brigade of this chat in the ministry")
 	ErrNotFree     = errors.New("card is not in the pool")
+	ErrNotDirect   = errors.New("card is not a direct hand-out")
 	ErrBadCSV      = errors.New("bad csv")
 	ErrBadPool     = errors.New("bad pool name")
 )
@@ -77,11 +82,14 @@ type Card struct {
 	GivenAt    pgtype.Timestamp
 }
 
-// Status: free (in the pool), given, or disabled (taken out by hand).
+// Status: free (in the pool), given (to a brigade, with a push), direct (to a
+// Telegram id without a brigade, sent by hand), or disabled (taken out by hand).
 func (c Card) Status() string {
 	switch {
 	case c.BrigadeID.Valid:
 		return "given"
+	case c.TelegramID.Valid:
+		return "direct"
 	case c.Active:
 		return "free"
 	default:
@@ -165,11 +173,13 @@ ON CONFLICT (brigade_id, event_type) DO UPDATE SET vars = EXCLUDED.vars, sent_at
 INSERT INTO head.brigadier_pro_actions (brigade_id, event_time, event_name, event_info)
 VALUES ($1, clock_timestamp() AT TIME ZONE 'UTC', $2, $3)
 `
+	// given = to a brigade (push) or directly to a Telegram id; disabled = out of
+	// the pool by hand, nobody got it.
 	sqlStats = `
 SELECT
 	count(*) FILTER (WHERE active AND brigade_id IS NULL),
-	count(*) FILTER (WHERE brigade_id IS NOT NULL),
-	count(*) FILTER (WHERE NOT active AND brigade_id IS NULL)
+	count(*) FILTER (WHERE brigade_id IS NOT NULL OR telegram_id IS NOT NULL),
+	count(*) FILTER (WHERE NOT active AND brigade_id IS NULL AND telegram_id IS NULL)
 FROM head.pro_cards
 WHERE pool = $1
 `
@@ -177,8 +187,8 @@ WHERE pool = $1
 SELECT
 	pool,
 	count(*) FILTER (WHERE active AND brigade_id IS NULL),
-	count(*) FILTER (WHERE brigade_id IS NOT NULL),
-	count(*) FILTER (WHERE NOT active AND brigade_id IS NULL)
+	count(*) FILTER (WHERE brigade_id IS NOT NULL OR telegram_id IS NOT NULL),
+	count(*) FILTER (WHERE NOT active AND brigade_id IS NULL AND telegram_id IS NULL)
 FROM head.pro_cards
 GROUP BY pool
 ORDER BY (pool = 'pro') DESC, pool
@@ -186,10 +196,27 @@ ORDER BY (pool = 'pro') DESC, pool
 	sqlList = `
 SELECT card_id, gift_id, link, pool, batch, note, active, imported_at, brigade_id, telegram_id, given_at
 FROM head.pro_cards
-WHERE ($1 = '' OR ($1 = 'free' AND active AND brigade_id IS NULL) OR ($1 = 'given' AND brigade_id IS NOT NULL) OR ($1 = 'disabled' AND NOT active AND brigade_id IS NULL))
+WHERE ($1 = ''
+	OR ($1 = 'free' AND active AND brigade_id IS NULL)
+	OR ($1 = 'given' AND (brigade_id IS NOT NULL OR telegram_id IS NOT NULL))
+	OR ($1 = 'direct' AND brigade_id IS NULL AND telegram_id IS NOT NULL)
+	OR ($1 = 'disabled' AND NOT active AND brigade_id IS NULL AND telegram_id IS NULL))
   AND ($3 = '' OR pool = $3)
 ORDER BY card_id
 LIMIT $2
+`
+	// A direct hand-out: the card leaves the pool on the Telegram id alone.
+	sqlMarkDirect = `
+UPDATE head.pro_cards
+SET active = false, telegram_id = $2, given_at = $3, note = $4
+WHERE card_id = $1 AND active AND brigade_id IS NULL
+`
+	// Release undoes a direct hand-out the bot could not deliver; a card given
+	// to a brigade (with its push and journal) is not released this way.
+	sqlRelease = `
+UPDATE head.pro_cards
+SET active = true, telegram_id = NULL, given_at = NULL, note = $2
+WHERE card_id = $1 AND brigade_id IS NULL AND telegram_id IS NOT NULL
 `
 	// The brigade a hand campaign sends to: the chat's live brigade with the
 	// newest chat record (a person may own several brigades, and a deleted one
@@ -540,6 +567,88 @@ func Gift(ctx context.Context, db *pgxpool.Pool, pool string, telegramID int64, 
 	return res, err
 }
 
+// GiftDirect hands one card of a campaign pool to a (covered) Telegram id the
+// ministry has no brigade for: the card is marked given on the id alone, no
+// push is queued (readpush needs a brigade), nothing is journaled. The caller
+// delivers the message itself with the bot token and calls Release for every
+// card the bot could not deliver. Same refusals as Gift except ErrNoBrigade;
+// with dry everything is rolled back.
+func GiftDirect(ctx context.Context, db *pgxpool.Pool, pool string, telegramID int64, now time.Time, info string, dry bool) (Card, error) {
+	if !ValidPool(pool) || pool == PoolPro {
+		return Card{}, fmt.Errorf("%w: %q (a campaign needs its own pool, not %q)", ErrBadPool, pool, PoolPro)
+	}
+
+	if telegramID == 0 {
+		return Card{}, ErrNoChat
+	}
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return Card{}, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var (
+		other   int64
+		givenAt pgtype.Timestamp
+	)
+
+	err = tx.QueryRow(ctx, sqlCardOfChat, telegramID).Scan(&other, &givenAt)
+	switch {
+	case err == nil:
+		return Card{CardID: other, GivenAt: givenAt}, ErrChatHasCard
+	case errors.Is(err, pgx.ErrNoRows):
+	default:
+		return Card{}, fmt.Errorf("card of chat: %w", err)
+	}
+
+	var c Card
+
+	err = tx.QueryRow(ctx, sqlPickFree, pool).Scan(&c.CardID, &c.GiftID, &c.Link, &c.Pool, &c.Batch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Card{}, ErrPoolEmpty
+	}
+
+	if err != nil {
+		return Card{}, fmt.Errorf("pick: %w", err)
+	}
+
+	note := fmt.Sprintf("direct to chat %d at %s (%s)", telegramID, now.Format(time.RFC3339), info)
+	if _, err := tx.Exec(ctx, sqlMarkDirect, c.CardID, telegramID, now, note); err != nil {
+		return Card{}, fmt.Errorf("mark direct: %w", err)
+	}
+
+	c.Active = false
+	c.Note = note
+	c.TelegramID = pgtype.Int8{Int64: telegramID, Valid: true}
+	c.GivenAt = pgtype.Timestamp{Time: now, Valid: true}
+
+	if dry {
+		return c, nil
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return Card{}, fmt.Errorf("commit: %w", err)
+	}
+
+	return c, nil
+}
+
+// Release puts a direct hand-out back into its pool (the bot could not deliver
+// the message). ErrNotDirect for a free, disabled or brigade-given card.
+func Release(ctx context.Context, db *pgxpool.Pool, cardID int64, note string) error {
+	tag, err := db.Exec(ctx, sqlRelease, cardID, note)
+	if err != nil {
+		return fmt.Errorf("release: %w", err)
+	}
+
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("card %d: %w", cardID, ErrNotDirect)
+	}
+
+	return nil
+}
+
 // ChatOf is the (covered) Telegram id and language a pro.* push would go to.
 func ChatOf(ctx context.Context, db *pgxpool.Pool, brigadeID uuid.UUID) (int64, string, error) {
 	var (
@@ -662,8 +771,8 @@ func Pools(ctx context.Context, db *pgxpool.Pool) ([]PoolStats, error) {
 	})
 }
 
-// List returns cards by status ("" = all, "free", "given", "disabled") and
-// pool ("" = every pool).
+// List returns cards by status ("" = all, "free", "given", "direct", "disabled")
+// and pool ("" = every pool).
 func List(ctx context.Context, db *pgxpool.Pool, status, pool string, limit int) ([]Card, error) {
 	rows, err := db.Query(ctx, sqlList, status, limit, pool)
 	if err != nil {

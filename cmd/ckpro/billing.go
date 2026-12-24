@@ -47,8 +47,8 @@ func applyBilling(ctx context.Context, db *pgxpool.Pool, client *partner.Client,
 	}
 
 	if !cfg.silent || res.Changed() > 0 {
-		fmt.Fprintf(os.Stderr, "%s: billing: %d goods in the feed, %d subscription claims: %d paid, %d renewed, %d bought outright, %d via an older billing user, %d unchanged, %d orphans\n",
-			LogTag, len(feed), len(claims), res.Started, res.Extended, res.Created, res.Reattributed, res.Unchanged, res.Orphans)
+		fmt.Fprintf(os.Stderr, "%s: billing: %d goods in the feed, %d subscription claims: %d paid, %d renewed, %d bought outright, %d via a bound billing user, %d via an older billing user, %d unchanged, %d orphans\n",
+			LogTag, len(feed), len(claims), res.Started, res.Extended, res.Created, res.Bound, res.Reattributed, res.Unchanged, res.Orphans)
 	}
 
 	return nil

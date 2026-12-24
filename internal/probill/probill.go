@@ -40,6 +40,10 @@ SELECT state, paid_until FROM head.brigadier_pro WHERE brigade_id = $1
 	// Another brigade of the same person (same covered Telegram id) that has a
 	// PRO row: the one-billing-user-per-Telegram-id case, where a payment lands
 	// on an older billing user than the brigade the person claimed PRO for.
+	// The brigade recorded as living on this billing user (newest binding).
+	sqlBoundBrigade = `
+SELECT brigade_id FROM head.brigadier_billing_users WHERE user_id = $1 ORDER BY bound_at DESC LIMIT 1
+`
 	sqlSameChatBrigade = `
 SELECT p.brigade_id
 FROM head.pro_telegram_ids p
@@ -117,13 +121,15 @@ type Result struct {
 	Extended     int // paid_until moved (renewal)
 	Created      int // PRO rows made for brigades that never claimed PRO (bought outright)
 	Reattributed int // applied to another brigade of the same Telegram id
+	Bound        int // applied to the brigade bound to the billing user (billinguser)
 	Unchanged    int // already paid at least as long
 	Orphans      int // goods on users we cannot map to a brigade
 	Notes        []string
 }
 
-// Changed: anything written.
-func (r Result) Changed() int { return r.Started + r.Extended + r.Created + r.Reattributed }
+// Changed: anything written. Reattributed and Bound say how a claim was
+// routed, not that it changed anything (a renewal seen again is unchanged).
+func (r Result) Changed() int { return r.Started + r.Extended + r.Created }
 
 // Apply writes the claims: one transaction per claim, a database error stops
 // the run (the next one retries), an unmappable claim is noted and skipped.
@@ -157,6 +163,20 @@ func applyOne(ctx context.Context, db *pgxpool.Pool, c Claim, res *Result, now t
 
 	target := c.Brigade
 	how := "paid by billing"
+
+	// A brigade bound to this billing user (billinguser, patch 031) comes
+	// first: the person's one user at the partner carries the goods of the
+	// brigade that lives on it, not of the brigade its id decodes to.
+	var bound uuid.UUID
+	switch err := tx.QueryRow(ctx, sqlBoundBrigade, c.User).Scan(&bound); {
+	case err == nil:
+		how = fmt.Sprintf("paid by billing via bound billing user %s", c.User)
+		target = bound
+		res.Bound++
+	case errors.Is(err, pgx.ErrNoRows):
+	default:
+		return fmt.Errorf("bound brigade of %s: %w", c.User, err)
+	}
 
 	var (
 		state     string

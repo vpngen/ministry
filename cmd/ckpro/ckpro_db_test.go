@@ -234,6 +234,13 @@ func TestNodeCommand(t *testing.T) {
 		t.Fatalf("paid open-ended: %q, want %q", got, want)
 	}
 
+	// a brigade bound to another billing user: the node is told which one
+	p = pending{BrigadeID: id, State: "paid"}
+	p.BillingUser.Bytes, p.BillingUser.Valid = uuid.MustParse("994c1e8f-cce6-4a4d-b28c-57943b8822ec"), true
+	if got, want := p.nodeCommand(), "proon -id 5Q66NCHXNNH73H74BFNHKJSNAE -state paid -user 994c1e8f-cce6-4a4d-b28c-57943b8822ec"; got != want {
+		t.Fatalf("bound: %q, want %q", got, want)
+	}
+
 	p = pending{BrigadeID: id, State: "cancelled"}
 	if got, want := p.nodeCommand(), "prooff -id 5Q66NCHXNNH73H74BFNHKJSNAE -state cancelled"; got != want {
 		t.Fatalf("cancelled: %q, want %q", got, want)

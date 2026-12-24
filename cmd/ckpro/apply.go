@@ -18,10 +18,13 @@ import (
 const (
 	// Rows the node does not reflect yet. Deleted brigades are skipped: the
 	// node is gone, delete_brigadier.sh handles their rows.
+	// bu.user_id: the billing user the brigade is bound to (billinguser), when
+	// not its own id; the node needs it to list the brigade's keys at the partner.
 	sqlPending = `
-SELECT bp.brigade_id, bp.state, bp.trial_until, bp.paid_until
+SELECT bp.brigade_id, bp.state, bp.trial_until, bp.paid_until, bu.user_id
 FROM head.brigadier_pro bp
 LEFT JOIN head.deleted_brigadiers d ON d.brigade_id = bp.brigade_id
+LEFT JOIN head.brigadier_billing_users bu ON bu.brigade_id = bp.brigade_id
 WHERE bp.finalizer = false AND bp.state <> 'none' AND d.brigade_id IS NULL
 ORDER BY bp.update_time
 `
@@ -33,10 +36,11 @@ WHERE brigade_id = $1 AND state = $2
 )
 
 type pending struct {
-	BrigadeID  uuid.UUID
-	State      string
-	TrialUntil pgtype.Timestamp
-	PaidUntil  pgtype.Timestamp
+	BrigadeID   uuid.UUID
+	State       string
+	TrialUntil  pgtype.Timestamp
+	PaidUntil   pgtype.Timestamp
+	BillingUser pgtype.UUID // bound billing user (billinguser), invalid = the brigade's own id
 }
 
 // nodeCommand - what the realm relays to the node (dc-mgmt turnon-pro, keydesk turnon-pro).
@@ -45,12 +49,22 @@ func (p pending) nodeCommand() string {
 
 	switch p.State {
 	case "trial":
-		return fmt.Sprintf("proon -id %s -state trial%s", bid, untilArg(p.TrialUntil))
+		return fmt.Sprintf("proon -id %s -state trial%s%s", bid, untilArg(p.TrialUntil), userArg(p.BillingUser))
 	case "paid":
-		return fmt.Sprintf("proon -id %s -state paid%s", bid, untilArg(p.PaidUntil))
+		return fmt.Sprintf("proon -id %s -state paid%s%s", bid, untilArg(p.PaidUntil), userArg(p.BillingUser))
 	default: // expired, cancelled
 		return fmt.Sprintf("prooff -id %s -state %s", bid, p.State)
 	}
+}
+
+// userArg - the bound billing user for the node (keydesk turnon-pro -user);
+// nothing for a brigade on its own id, and the node then clears any override.
+func userArg(u pgtype.UUID) string {
+	if !u.Valid {
+		return ""
+	}
+
+	return " -user " + uuid.UUID(u.Bytes).String()
 }
 
 func untilArg(ts pgtype.Timestamp) string {
@@ -73,7 +87,7 @@ func applyToNodes(ctx context.Context, db *pgxpool.Pool, sshconf *ssh.ClientConf
 
 	for rows.Next() {
 		var p pending
-		if err := rows.Scan(&p.BrigadeID, &p.State, &p.TrialUntil, &p.PaidUntil); err != nil {
+		if err := rows.Scan(&p.BrigadeID, &p.State, &p.TrialUntil, &p.PaidUntil, &p.BillingUser); err != nil {
 			rows.Close()
 
 			return fmt.Errorf("scan pending: %w", err)

@@ -18,7 +18,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	jwtsvc "github.com/vpngen/keydesk/pkg/jwt"
+	"github.com/vpngen/ministry/internal/billinguser"
+	"github.com/vpngen/ministry/internal/partner"
 	"github.com/vpngen/ministry/internal/pgsql"
 )
 
@@ -91,7 +94,23 @@ func main() {
 		fatal(w, jout, "%s: Access denied\n", LogTag)
 	}
 
+	// A PRO brigade of a person the partner already knows (one billing user
+	// per Telegram id for life) cannot get a user of its own: the brigade is
+	// bound to the holder and no reserve is posted (billinguser, patch 031).
+	// VIP reservations keep the old path; any failure here falls back to it.
+	reserve := true
+
 	if !cfg.mock {
+		if bound, why := bindToHolder(ctx, db, brigadeID, userIdentity); bound {
+			reserve = false
+
+			fmt.Fprintf(os.Stderr, "%s: %s\n", LogTag, why)
+		} else if why != "" {
+			fmt.Fprintf(os.Stderr, "%s: %s\n", LogTag, why)
+		}
+	}
+
+	if !cfg.mock && reserve {
 		c := &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: NewBearerAuthTransport(&cfg.jwtIssuer, nil),
@@ -257,4 +276,58 @@ func parseArgs() ([]byte, uuid.UUID, string, bool, bool, config, error) {
 	}
 
 	return token, brigadeID, userIdentity, *chunked, *jout, cfg, nil
+}
+
+const sqlIsProBrigade = `
+SELECT EXISTS (SELECT 1 FROM head.brigadier_pro WHERE brigade_id = $1)
+`
+
+// bindToHolder: the billing user id the bot sends is the brigade's own
+// (obfuscated) id; the brigade behind it is a PRO brigade when it has a PRO
+// row. For such a brigade the partner is asked who holds the Telegram id
+// (billing admin API, PRO_ADMIN_TOKEN of ckpro.env): another user means the
+// brigade lives there from now on and the reserve is skipped. Returns whether
+// the reserve is skipped and a line for the log ("" when there is nothing to
+// say). Any failure keeps the old behaviour: reserve as before.
+func bindToHolder(ctx context.Context, db *pgxpool.Pool, userID uuid.UUID, telegramID string) (bool, string) {
+	pcfg, err := partner.ConfigFromEnv()
+	if err != nil {
+		return false, "billing user lookup skipped: partner config: " + err.Error()
+	}
+
+	if pcfg.IssueStyle() != partner.IssueStyleAdmin {
+		return false, ""
+	}
+
+	brigadeID := pcfg.UserID(userID) // the obfuscation is an involution
+
+	var pro bool
+	if err := db.QueryRow(ctx, sqlIsProBrigade, brigadeID).Scan(&pro); err != nil {
+		return false, "billing user lookup skipped: pro row: " + err.Error()
+	}
+
+	if !pro {
+		return false, ""
+	}
+
+	client, err := partner.New(pcfg, nil)
+	if err != nil {
+		return false, "billing user lookup skipped: partner client: " + err.Error()
+	}
+
+	r, err := billinguser.Resolve(ctx, db, pcfg, client, brigadeID, telegramID, billinguser.SourceReserve)
+	if err != nil {
+		return false, "billing user lookup failed, reserving as before: " + err.Error()
+	}
+
+	switch {
+	case r.Bound && r.Learned:
+		return true, fmt.Sprintf("brigade %s bound to billing user %s (the Telegram id's holder), reserve skipped", brigadeID, r.User)
+	case r.Bound:
+		return true, fmt.Sprintf("brigade %s lives on billing user %s, reserve skipped", brigadeID, r.User)
+	case r.Exists:
+		return true, fmt.Sprintf("brigade %s already has its billing user %s, reserve skipped", brigadeID, r.User)
+	default:
+		return false, ""
+	}
 }

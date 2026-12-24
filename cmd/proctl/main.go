@@ -10,7 +10,8 @@
 //	proctl prokey -revoke <key_id> [-reason <text>] [-local]                         revoke one key at the partner (-local: mark only)
 //	proctl prokey -probe (-id <uuid|base32> | -user <partner user id>) [-tg <id>]    print the partner's goods, decoded; -tg checks the Telegram id's billing user; no database
 //	proctl prokey -id <uuid|base32> -link <url> [-kind basic|unlim] [-note <text>]   store a link by hand (no partner)
-//	proctl prostate -id <uuid|base32>                                                show state, keys, claims, card
+//	proctl prostate -id <uuid|base32>                                                show state, keys, claims, card, billing user
+//	proctl prouser  -id <uuid|base32> [-tg <telegram id> | -bind <user id> | -unbind] the brigade's billing user (billinguser): show, resolve, bind, unbind
 //	proctl card -import <csv> [-pool <name>] [-batch <label>]                        load Generator Card links (CARDS.md); pool pro = the PRO hand-out
 //	proctl card -stats | -list [-pool <name>] [-status free|given|disabled] [-limit n] [-full]   the pools
 //	proctl card -give -id <uuid|base32>                                              hand a PRO-pool card to a brigade now
@@ -85,6 +86,8 @@ func main() {
 		runErr = cmdProState(ctx, db, os.Args[2:])
 	case "card":
 		runErr = cmdCard(ctx, db, os.Args[2:])
+	case "prouser":
+		runErr = cmdProUser(ctx, db, os.Args[2:])
 	case "invoice":
 		runErr = cmdInvoice(ctx, db, os.Args[2:])
 	default:
@@ -114,6 +117,7 @@ func usage() {
   proctl prokey   -probe (-id <uuid|base32> | -user <partner user id>) [-tg <telegram id>]
   proctl prokey   -id <uuid|base32> -link <url> [-kind basic|unlim] [-note <text>]
   proctl prostate -id <uuid|base32>
+  proctl prouser  -id <uuid|base32> [-tg <telegram id> | -bind <user id> | -unbind]
   proctl card     -import <csv> [-pool <name>] [-batch <label>]
   proctl card     -stats
   proctl card     -list [-pool <name>] [-status free|given|disabled] [-limit n] [-full]
@@ -801,6 +805,12 @@ func cmdProState(ctx context.Context, db *pgxpool.Pool, args []string) error {
 		}
 
 		fmt.Printf("action: %s %-6s %s\n", fmtTS(at), name, info)
+	}
+
+	if pcfg, err := partner.ConfigFromEnv(); err == nil {
+		if err := printBillingUser(ctx, db, pcfg, id); err != nil {
+			fmt.Printf("billing user: %s\n", err)
+		}
 	}
 
 	card, ok, err := procards.ForBrigade(ctx, db, id)

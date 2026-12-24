@@ -186,3 +186,44 @@ func TestApply(t *testing.T) {
 		t.Fatalf("notes: %v", res.Notes)
 	}
 }
+
+// A subscription good on a billing user that a brigade is bound to
+// (billinguser, patch 031) pays that brigade, not the one the user id decodes
+// to: the person's first-ever reservation holds their Telegram id for life.
+func TestApplyBoundUser(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	month := now.Add(30 * 24 * time.Hour)
+	cfg := partner.Config{ProductSub: partner.DefaultProductSub}
+	cfg.ObfsUUID = partner.MaskObfs(uuid.MustParse("d8fc0859-c1a4-4d29-94e1-4fdea70ff8b8"))
+
+	trial := brigade(t, db, "trial", nil, 24537000000011, 0)
+	oldOne := brigade(t, db, "", nil, 0, 0) // the stale reservation whose user holds the Telegram id; no chat rows at all
+	holder := cfg.UserID(oldOne)
+
+	if _, err := db.Exec(ctx, "INSERT INTO head.brigadier_billing_users (brigade_id, user_id, source) VALUES ($1, $2, 'test')", trial, holder); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Exec(ctx, "DELETE FROM head.brigadier_billing_users WHERE brigade_id = $1", trial) })
+
+	feed := []partner.Good{{UserID: holder, GoodID: "b1", ProductID: partner.DefaultProductSub[0], Provider: "Gatepay", Expiry: month}}
+
+	res, err := Apply(ctx, db, Collect(feed, cfg, now), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if res.Bound != 1 || res.Started != 1 || res.Created != 0 || res.Reattributed != 0 || res.Orphans != 0 {
+		t.Fatalf("result: %+v", res)
+	}
+
+	if state, until, _ := proRow(t, db, trial); state != "paid" || until == nil || !until.Equal(month) {
+		t.Fatalf("bound brigade: %s %v", state, until)
+	}
+
+	var stale int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM head.brigadier_pro WHERE brigade_id = $1", oldOne).Scan(&stale); err != nil || stale != 0 {
+		t.Fatalf("the stale reservation got a PRO row: %d %v", stale, err)
+	}
+}

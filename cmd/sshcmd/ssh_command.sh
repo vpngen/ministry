@@ -57,7 +57,14 @@ elif [ "readpushvip" = "${cmd}" ]; then
 elif [ "reqvipid" = "${cmd}" ]; then
     OBFS_UUID="${OBFS_UUID}" MOCK="${MOCK}" "${basedir}"/reqvipid "$@"
 elif [ "reservebrigade" = "${cmd}" ]; then
-    VIP_ENDPOINT="${VIP_ENDPOINT}" "${basedir}"/reservebrigade "$@"
+    # the billing-user lookup (billinguser) needs the partner knobs of ckpro.env (PRO_ADMIN_TOKEN, PRO_ADMIN_URL)
+    if [ -s /etc/vgdept/ckpro.env ]; then
+        set -a
+        # shellcheck disable=SC1091
+        . /etc/vgdept/ckpro.env
+        set +a
+    fi
+    OBFS_UUID="${OBFS_UUID}" VIP_ENDPOINT="${VIP_ENDPOINT}" "${basedir}"/reservebrigade "$@"
 else
     echo "Unknown command: ${cmd}"
     printdef

@@ -58,7 +58,7 @@ func proBrigade(t *testing.T, db *pgxpool.Pool, state string, tgid int64) uuid.U
 	}
 
 	t.Cleanup(func() {
-		for _, tbl := range []string{"brigadier_pro_keys_sync", "brigadier_pro_keys", "brigadier_pro_actions", "pro_telegram_ids", "brigadier_pro", "brigadiers_ids"} {
+		for _, tbl := range []string{"brigadier_billing_users", "brigadier_pro_keys_sync", "brigadier_pro_keys", "brigadier_pro_actions", "pro_telegram_ids", "brigadier_pro", "brigadiers_ids"} {
 			db.Exec(ctx, "DELETE FROM head."+tbl+" WHERE brigade_id = $1", id)
 		}
 	})
@@ -154,14 +154,29 @@ func TestProkey(t *testing.T) {
 		t.Fatalf("no interval: %+v", answ)
 	}
 
-	// a Telegram id on a foreign billing user: refused before anything is created
+	// the chat's Telegram id sits on another billing user (the person's first
+	// reservation, one user per person at the partner for life): the brigade is
+	// bound to that user and the key is made there (billinguser, 2026-12-25)
 	a = base
 	a.request = "r-7"
 	a.tg = "1003"
 	a.kind = partner.KindUnlim
 	issuedBefore = len(f.Issued)
+	if answ := run(ctx, db, f, cfg, a, now.Add(48*time.Hour)); answ.Code != 200 || answ.Status != statusIssued || len(f.Issued) != issuedBefore+1 {
+		t.Fatalf("bind to the holder: %+v", answ)
+	}
+
+	var boundTo uuid.UUID
+	if err := db.QueryRow(ctx, "SELECT user_id FROM head.brigadier_billing_users WHERE brigade_id = $1", paid).Scan(&boundTo); err != nil || boundTo != f.Users["1003"].UserID {
+		t.Fatalf("binding: %s %v", boundTo, err)
+	}
+
+	// the partner moved the Telegram id to yet another user: refused, by hand
+	f.Users["1003"] = partner.AdminUser{DBID: 4, UserID: uuid.New(), TelegramID: "1003", Created: "2026-12-01"}
+	a.request = "r-7b"
+	issuedBefore = len(f.Issued)
 	if answ := run(ctx, db, f, cfg, a, now.Add(48*time.Hour)); answ.Code != 422 || answ.Status != statusBillingMismatch || len(f.Issued) != issuedBefore {
-		t.Fatalf("mismatch: %+v", answ)
+		t.Fatalf("moved Telegram id: %+v", answ)
 	}
 
 	// trial brigade: this config has no trial caps, so a cap of 0 closes the kind

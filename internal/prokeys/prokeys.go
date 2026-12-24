@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/vpngen/ministry/internal/billinguser"
 	"github.com/vpngen/ministry/internal/partner"
 	"github.com/vpngen/ministry/internal/socketkey"
 )
@@ -186,7 +187,13 @@ func AddNamedAction(ctx context.Context, db *pgxpool.Pool, brigadeID uuid.UUID, 
 // Sync pulls the brigade's goods from the partner and reconciles the rows.
 func Sync(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.UUID) (*Report, error) {
 	cfg := p.Config()
-	userID := cfg.UserID(brigadeID)
+
+	// the brigade's billing user: its own id, or the one it was bound to
+	// (billinguser: one billing user per person at the partner)
+	userID, _, err := billinguser.UserOf(ctx, db, cfg, brigadeID)
+	if err != nil {
+		return nil, err
+	}
 
 	goods, _, err := p.Goods(ctx, userID)
 	if err != nil {
@@ -404,8 +411,13 @@ func IssueKey(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.U
 		return nil, err
 	}
 
+	userID, _, err := billinguser.UserOf(ctx, db, cfg, brigadeID)
+	if err != nil {
+		return nil, err
+	}
+
 	if cfg.IssueURL == "" {
-		return nil, fmt.Errorf("issue %s (product %s) for user %s: %w", kind, productID, cfg.UserID(brigadeID), partner.ErrNoIssueEndpoint)
+		return nil, fmt.Errorf("issue %s (product %s) for user %s: %w", kind, productID, userID, partner.ErrNoIssueEndpoint)
 	}
 
 	before, err := Sync(ctx, db, p, brigadeID)
@@ -417,8 +429,8 @@ func IssueKey(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.U
 		return before, fmt.Errorf("%w: brigade %s holds %d active keys, cap %d", ErrKeyLimit, brigadeID, n, cfg.MaxActiveKeys)
 	}
 
-	if _, err := p.Issue(ctx, cfg.UserID(brigadeID), productID, requestID); err != nil {
-		return nil, fmt.Errorf("issue %s (product %s) for user %s: %w", kind, productID, cfg.UserID(brigadeID), err)
+	if _, err := p.Issue(ctx, userID, productID, requestID); err != nil {
+		return nil, fmt.Errorf("issue %s (product %s) for user %s: %w", kind, productID, userID, err)
 	}
 
 	if _, err := db.Exec(ctx, sqlAddAction, brigadeID, fmt.Sprintf("key %s issued at the partner (product %s, request %s)", kind, productID, requestID)); err != nil {
@@ -440,19 +452,43 @@ type Issued struct {
 
 // userResolver finds the brigade's billing user at the partner; the issue
 // paths differ only here: by the Telegram id the bot passes, or by the
-// brigade's own user id. Both make sure the user is the brigade's.
-type userResolver func(ctx context.Context, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error)
+// brigade's billing user id. Both make sure the user is the brigade's.
+type userResolver func(ctx context.Context, db *pgxpool.Pool, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error)
 
+// byTelegramID asks who holds the Telegram id. The partner keeps one billing
+// user per person, bound by the first reserve ever made for them, so a brigade
+// that is not bound yet and finds its Telegram id on another user has no user
+// of its own and never will: it is bound to that user here and lives there
+// from now on (billinguser). A brigade already bound to a different user than
+// the holder means the partner moved the Telegram id: refused, by hand.
 func byTelegramID(telegramID string) userResolver {
-	return func(ctx context.Context, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error) {
+	return func(ctx context.Context, db *pgxpool.Pool, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error) {
 		user, err := p.LookupUser(ctx, telegramID)
 		if err != nil {
 			return nil, fmt.Errorf("billing user of brigade %s: %w", brigadeID, err)
 		}
 
-		if want := cfg.UserID(brigadeID); user.UserID != want {
-			return nil, fmt.Errorf("%w: brigade %s expects billing user %s, the Telegram id is on %s (db %d, since %s)",
+		want, bound, err := billinguser.UserOf(ctx, db, cfg, brigadeID)
+		if err != nil {
+			return nil, err
+		}
+
+		if user.UserID == want {
+			return user, nil
+		}
+
+		if bound {
+			return nil, fmt.Errorf("%w: brigade %s is bound to billing user %s, the Telegram id is on %s (db %d, since %s)",
 				partner.ErrBillingUserMismatch, brigadeID, want, user.UserID, user.DBID, user.Created)
+		}
+
+		if _, err := billinguser.Bind(ctx, db, cfg, brigadeID, user.UserID, billinguser.SourceKeys); err != nil {
+			return nil, err
+		}
+
+		if _, err := db.Exec(ctx, sqlAddAction, brigadeID,
+			fmt.Sprintf("billing user bound to %s (db %d, since %s) by the Telegram id; the brigade's own id %s has no user at the partner", user.UserID, user.DBID, user.Created, want)); err != nil {
+			return nil, fmt.Errorf("add action: %w", err)
 		}
 
 		return user, nil
@@ -463,8 +499,11 @@ func byTelegramID(telegramID string) userResolver {
 // users by user_id (probe of 2026-12-21), the Telegram id comes back in the
 // answer and is used for the create call only, never stored.
 func byBrigadeID() userResolver {
-	return func(ctx context.Context, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error) {
-		want := cfg.UserID(brigadeID)
+	return func(ctx context.Context, db *pgxpool.Pool, p Partner, cfg partner.Config, brigadeID uuid.UUID) (*partner.AdminUser, error) {
+		want, _, err := billinguser.UserOf(ctx, db, cfg, brigadeID)
+		if err != nil {
+			return nil, err
+		}
 
 		user, err := p.LookupUserByID(ctx, want)
 		if err != nil {
@@ -534,7 +573,7 @@ func issueKey(ctx context.Context, db *pgxpool.Pool, p Partner, brigadeID uuid.U
 		return nil, fmt.Errorf("%w: brigade %s holds %d active keys, cap %d", ErrKeyLimit, brigadeID, n, cfg.MaxActiveKeys)
 	}
 
-	user, err := resolve(ctx, p, cfg, brigadeID)
+	user, err := resolve(ctx, db, p, cfg, brigadeID)
 	if err != nil {
 		return nil, err
 	}

@@ -293,10 +293,31 @@ func TestIssueKeyFor(t *testing.T) {
 		t.Fatalf("no billing user: %v %v", err, f.Issued)
 	}
 
-	// another brigade's billing user: refused, nothing created
-	if _, err := IssueKeyFor(ctx, db, f, id, partner.KindBasic, "r-1", "111"); !errors.Is(err, partner.ErrBillingUserMismatch) || len(f.Issued) != 0 {
-		t.Fatalf("mismatch: %v %v", err, f.Issued)
+	// a Telegram id held by another billing user: the brigade has no user of
+	// its own at the partner (one per person for life), so it is bound to the
+	// holder and the key is made there (TestBoundBillingUser has the rest). A
+	// second brigade, so the one under test stays on its own id.
+	id2 := uuid.New()
+	if _, err := db.Exec(ctx, "INSERT INTO head.brigadiers_ids (brigade_id, created_at) VALUES ($1, NOW() AT TIME ZONE 'UTC')", id2); err != nil {
+		t.Fatal(err)
 	}
+
+	t.Cleanup(func() {
+		for _, tbl := range []string{"brigadier_billing_users", "brigadier_pro_keys_sync", "brigadier_pro_keys", "brigadier_pro_actions", "brigadiers_ids"} {
+			db.Exec(ctx, "DELETE FROM head."+tbl+" WHERE brigade_id = $1", id2)
+		}
+	})
+
+	if out, err := IssueKeyFor(ctx, db, f, id2, partner.KindBasic, "r-1", "111"); err != nil || out.UserDB != 23450 || len(f.Issued) != 1 {
+		t.Fatalf("bind to the holder: %+v %v %v", out, err, f.Issued)
+	}
+
+	var boundTo uuid.UUID
+	if err := db.QueryRow(ctx, "SELECT user_id FROM head.brigadier_billing_users WHERE brigade_id = $1", id2).Scan(&boundTo); err != nil || boundTo != other {
+		t.Fatalf("binding of the second brigade: %s %v", boundTo, err)
+	}
+
+	f.Issued, f.Serial = nil, 0 // the rest counts the calls and goods of the brigade under test
 
 	// the brigade's own billing user: created, decoded, stored by the sync
 	out, err := IssueKeyFor(ctx, db, f, id, partner.KindBasic, "r-2", "222")
@@ -386,5 +407,63 @@ func TestIssueKeyForBrigade(t *testing.T) {
 
 	if log := actions(t, db, id); strings.Contains(log, "333") && strings.Contains(log, "telegram") {
 		t.Errorf("journal must not carry the Telegram id: %s", log)
+	}
+}
+
+// A brigade bound to another billing user (billinguser, patch 031) syncs that
+// user's goods; a key issue by Telegram id binds an unbound brigade to the
+// user that holds the Telegram id instead of refusing.
+func TestBoundBillingUser(t *testing.T) {
+	db, id := testDB(t)
+	ctx := context.Background()
+	f := prokeystest.New(basic, unlim).AdminStyle()
+	holder := uuid.New() // the person's first-ever billing user, not this brigade's id
+
+	t.Cleanup(func() { db.Exec(ctx, "DELETE FROM head.brigadier_billing_users WHERE brigade_id = $1", id) })
+
+	// the partner: the Telegram id lives on the holder, which has one Unlim good
+	f.Users["4242"] = partner.AdminUser{DBID: 9, UserID: holder, TelegramID: "4242", Created: "2026-09-01"}
+	f.Set(holder, f.Good(holder, "h1", unlim, prokeystest.Content("VPN_h1", "h1.example")))
+
+	// unbound: the sync looks at the brigade's own user and sees nothing
+	rep, err := Sync(ctx, db, f, id)
+	if err != nil || len(rep.Rows) != 0 {
+		t.Fatalf("sync unbound: %d rows, %v", len(rep.Rows), err)
+	}
+
+	// a key by Telegram id: binds and issues on the holder
+	out, err := IssueKeyFor(ctx, db, f, id, "basic", "req-bound-1", "4242")
+	if err != nil {
+		t.Fatalf("issue by telegram: %v", err)
+	}
+
+	if out.UserDB != 9 {
+		t.Fatalf("issued on user db %d", out.UserDB)
+	}
+
+	var boundTo uuid.UUID
+	if err := db.QueryRow(ctx, "SELECT user_id FROM head.brigadier_billing_users WHERE brigade_id = $1", id).Scan(&boundTo); err != nil || boundTo != holder {
+		t.Fatalf("binding: %s %v", boundTo, err)
+	}
+
+	// bound: the sync lists the holder's goods (the old Unlim and the new Basic)
+	rep, err = Sync(ctx, db, f, id)
+	if err != nil || active(rep.Rows) != 2 {
+		t.Fatalf("sync bound: %d active, %v", active(rep.Rows), err)
+	}
+
+	// and the brigade-id path resolves the same user
+	if _, err := IssueKeyForBrigade(ctx, db, f, id, "unlim", "req-bound-2"); err != nil {
+		t.Fatalf("issue by brigade: %v", err)
+	}
+
+	if rep, err = Sync(ctx, db, f, id); err != nil || active(rep.Rows) != 3 {
+		t.Fatalf("sync after: %d active, %v", active(rep.Rows), err)
+	}
+
+	// the Telegram id moved to yet another user at the partner: refused, by hand
+	f.Users["4242"] = partner.AdminUser{DBID: 10, UserID: uuid.New(), TelegramID: "4242"}
+	if _, err := IssueKeyFor(ctx, db, f, id, "basic", "req-bound-3", "4242"); !errors.Is(err, partner.ErrBillingUserMismatch) {
+		t.Fatalf("moved Telegram id: %v", err)
 	}
 }

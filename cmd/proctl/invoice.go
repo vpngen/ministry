@@ -85,9 +85,10 @@ func listInvoices(ctx context.Context, db *pgxpool.Pool, id interface{ String() 
 			paid = inv.PaidAt.Time.Format("2006-01-02 15:04")
 		}
 
-		fmt.Printf("#%d %-6s %-5s %s -> %s  subscription %s  keys %s  total %s  paid %s  ref %q  %s\n",
+		fmt.Printf("#%d %-6s %-5s %s -> %s  subscription %s  keys %s  total %s  credit %s  due %s  paid %s  ref %q  %s\n",
 			inv.InvoiceID, inv.Kind, inv.Status, inv.PeriodStart.Format("2006-01-02"), inv.PeriodEnd.Format("2006-01-02"),
-			proledger.Amount(inv.SubscriptionCents), proledger.Amount(inv.KeysCents), proledger.Amount(inv.TotalCents), paid, inv.PaymentRef, inv.Note)
+			proledger.Amount(inv.SubscriptionCents), proledger.Amount(inv.KeysCents), proledger.Amount(inv.TotalCents),
+			proledger.Amount(inv.CreditCents), proledger.Amount(inv.TotalCents-inv.CreditCents), paid, inv.PaymentRef, inv.Note)
 
 		lines, err := proledger.Lines(ctx, db, inv.InvoiceID)
 		if err != nil {
@@ -96,7 +97,7 @@ func listInvoices(ctx context.Context, db *pgxpool.Pool, id interface{ String() 
 
 		for _, l := range lines {
 			switch l.Kind {
-			case proledger.LineSubscription:
+			case proledger.LineSubscription, proledger.LineCredit:
 				fmt.Printf("    %-12s %-11s %s\n", l.Kind, l.Variant, proledger.Amount(l.Cents))
 			default:
 				ended := ""

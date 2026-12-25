@@ -90,6 +90,8 @@ func main() {
 		runErr = cmdProUser(ctx, db, os.Args[2:])
 	case "invoice":
 		runErr = cmdInvoice(ctx, db, os.Args[2:])
+	case "credit":
+		runErr = cmdCredit(ctx, db, os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -127,7 +129,11 @@ func usage() {
   proctl card     -disable <card_id> [-note <text>]
   proctl invoice  -id <uuid|base32>
   proctl invoice  -paid <invoice_id> [-amount <cents>] [-ref <text>] [-note <text>]
-  proctl invoice  -void <invoice_id> [-note <text>]`)
+  proctl invoice  -void <invoice_id> [-note <text>]
+  proctl credit   -id <uuid|base32>
+  proctl credit   -id <uuid|base32> -add <cents> [-note <text>]
+  proctl credit   -id <uuid|base32> -vip [-per-month <cents>] [-note <text>]
+  proctl credit   -zero <credit_id> [-note <text>]`)
 }
 
 // parseBrigadeID accepts the uuid or the base32 form used on nodes and realms.

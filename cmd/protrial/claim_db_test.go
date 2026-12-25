@@ -99,7 +99,7 @@ func TestClaimDB(t *testing.T) {
 
 	regular := f.newBrigade(t, db, "Regular")
 
-	d, err := claim(ctx, db, regular, tgid, "ru", now, 14)
+	d, err := claim(ctx, db, regular, tgid, "ru", now, 14, 0)
 	if err != nil || d.Code != 200 || d.Status != statusTrial {
 		t.Fatalf("first claim: %+v, %v", d, err)
 	}
@@ -134,18 +134,18 @@ func TestClaimDB(t *testing.T) {
 	}
 
 	// Same brigade again: already active.
-	if d, err := claim(ctx, db, regular, tgid, "ru", now.Add(time.Hour), 14); err != nil || d.Code != 409 {
+	if d, err := claim(ctx, db, regular, tgid, "ru", now.Add(time.Hour), 14, 0); err != nil || d.Code != 409 {
 		t.Fatalf("second claim: %+v, %v", d, err)
 	}
 
 	// Another brigade of the same chat while the trial runs: refused.
 	second := f.newBrigade(t, db, "Second")
-	if d, err := claim(ctx, db, second, tgid, "ru", now.Add(time.Hour), 14); err != nil || d.Code != 429 {
+	if d, err := claim(ctx, db, second, tgid, "ru", now.Add(time.Hour), 14, 0); err != nil || d.Code != 429 {
 		t.Fatalf("other trial active: %+v, %v", d, err)
 	}
 
 	// A different chat may take a trial on that brigade.
-	if d, err := claim(ctx, db, second, tgid+1, "en", now.Add(time.Hour), 7); err != nil || d.Code != 200 || d.Days != 7 {
+	if d, err := claim(ctx, db, second, tgid+1, "en", now.Add(time.Hour), 7, 0); err != nil || d.Code != 200 || d.Days != 7 {
 		t.Fatalf("second brigade, other chat: %+v, %v", d, err)
 	}
 
@@ -153,7 +153,7 @@ func TestClaimDB(t *testing.T) {
 	if _, err := db.Exec(ctx, "UPDATE head.brigadier_pro SET state = 'expired' WHERE brigade_id = $1", regular); err != nil {
 		t.Fatal(err)
 	}
-	if d, err := claim(ctx, db, regular, tgid, "ru", now.Add(20*24*time.Hour), 14); err != nil || d.Code != 422 {
+	if d, err := claim(ctx, db, regular, tgid, "ru", now.Add(20*24*time.Hour), 14, 0); err != nil || d.Code != 422 {
 		t.Fatalf("trial used: %+v, %v", d, err)
 	}
 
@@ -169,7 +169,7 @@ func TestClaimDB(t *testing.T) {
 	if _, err := db.Exec(ctx, "INSERT INTO head.brigadier_vip (brigade_id, vip_expire, finalizer) VALUES ($1, $2, true)", vip, now.Add(30*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	d, err = claim(ctx, db, vip, tgid+2, "ru", now, 14)
+	d, err = claim(ctx, db, vip, tgid+2, "ru", now, 14, 0)
 	if err != nil || d.Code != 200 || d.Status != statusPaid || !d.VIP {
 		t.Fatalf("vip claim: %+v, %v", d, err)
 	}
@@ -199,7 +199,7 @@ func TestClaimDB(t *testing.T) {
 	if _, err := db.Exec(ctx, "INSERT INTO head.brigadier_vip (brigade_id, vip_expire, finalizer) VALUES ($1, $2, true)", vip2, now.Add(30*24*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if d, err := claim(ctx, db, vip2, tgid+2, "ru", now, 14); err != nil || d.Code != 200 || d.Status != statusPaid {
+	if d, err := claim(ctx, db, vip2, tgid+2, "ru", now, 14, 0); err != nil || d.Code != 200 || d.Status != statusPaid {
 		t.Fatalf("vip2 claim: %+v, %v", d, err)
 	}
 	if _, ok, _ := procards.ForBrigade(ctx, db, vip2); ok {
@@ -212,7 +212,7 @@ func TestClaimDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.brigades = append(f.brigades, orphan)
-	if _, err := claim(ctx, db, orphan, tgid+3, "ru", now, 14); err == nil || err != errNotProvisioned {
+	if _, err := claim(ctx, db, orphan, tgid+3, "ru", now, 14, 0); err == nil || err != errNotProvisioned {
 		t.Fatalf("orphan: err = %v, want errNotProvisioned", err)
 	}
 }

@@ -22,7 +22,11 @@ WHERE telegram_id = $1
 LIMIT 1
 `
 	// A chat that owns a live brigade (free, VIP or PRO) is sent to «I have
-	// a brigade»: PRO is added to it, no second brigade is made.
+	// a brigade»: PRO is added to it, no second brigade is made. Live means
+	// built on a realm (head.brigadiers): a VIP reservation (reqvipid) links
+	// the chat in vip_telegram_ids to a brigade id that was never built, and
+	// 5121 of 6269 chats carry such a link (2026-12-25), so without the join
+	// a person with no brigade at all was told he has one.
 	sqlHasBrigade = `
 SELECT t.brigade_id
 FROM (
@@ -32,6 +36,7 @@ FROM (
 	UNION ALL
 	SELECT brigade_id, telegram_id FROM head.pro_telegram_ids
 ) t
+JOIN head.brigadiers b ON b.brigade_id = t.brigade_id
 LEFT JOIN head.deleted_brigadiers d ON d.brigade_id = t.brigade_id
 WHERE t.telegram_id = $1 AND d.brigade_id IS NULL
 LIMIT 1

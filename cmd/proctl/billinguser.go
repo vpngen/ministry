@@ -45,6 +45,12 @@ func cmdProUser(ctx context.Context, db *pgxpool.Pool, args []string) error {
 		return err
 	}
 
+	// without the partner knobs (ckpro.env) the obfuscation key is zero and
+	// every id would print and bind as the raw brigade id: refuse
+	if pcfg.ObfsUUID == uuid.Nil {
+		return fmt.Errorf("OBFS_UUID is not set: run with the knobs of /etc/vgdept/ckpro.env (set -a; . /etc/vgdept/ckpro.env; set +a): %w", errUsage)
+	}
+
 	switch {
 	case *unbind:
 		if err := billinguser.Unbind(ctx, db, id); err != nil {
@@ -96,6 +102,12 @@ func cmdProUser(ctx context.Context, db *pgxpool.Pool, args []string) error {
 
 // printBillingUser: the one line prostate and prouser share.
 func printBillingUser(ctx context.Context, db *pgxpool.Pool, pcfg partner.Config, id uuid.UUID) error {
+	if pcfg.ObfsUUID == uuid.Nil {
+		fmt.Println("billing user: unknown here (OBFS_UUID not set, run with the knobs of ckpro.env)")
+
+		return nil
+	}
+
 	user, bound, err := billinguser.UserOf(ctx, db, pcfg, id)
 	if err != nil {
 		return err

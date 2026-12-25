@@ -6,7 +6,9 @@
 //
 // The brigade is identified exactly like checkbrigadier (name + words). A regular
 // brigade gets a trial of PRO_TRIAL_DAYS days (default 14); a brigade with an
-// active VIP gets PRO at once with the first month free (state paid). Each
+// active VIP gets PRO at once with the first month free (state paid) and its
+// prepaid VIP days left as credit for the invoices after it (the «VIP bank»,
+// PRO_VIP_CREDIT_CENTS per 30 days, default 1000, 0 = off). Each
 // brigade gets its free period once, and one Telegram id may run only one trial
 // at a time. The node is switched by ckpro (finalizer = false until then).
 // Contract: embassy-tgbot/context/PRO_STATE_TRIAL.md section 6.3.
@@ -41,11 +43,15 @@ const (
 var errInvalidArgs = errors.New("invalid args")
 
 type config struct {
-	dbURL     string
-	obfsUUID  uuid.UUID
-	trialDays int
-	closed    bool
+	dbURL          string
+	obfsUUID       uuid.UUID
+	trialDays      int
+	closed         bool
+	vipCreditCents int64 // the «VIP bank» per 30 prepaid VIP days, 0 = off
 }
+
+// defaultVIPCreditCents - 10 EUR a month (Yusup, 2026-12-25).
+const defaultVIPCreditCents = 1000
 
 func main() {
 	var w io.WriteCloser
@@ -105,7 +111,7 @@ func main() {
 
 	now := time.Now().UTC()
 
-	d, err := claim(ctx, db, brigadeID, a.tgid, a.lang, now, cfg.trialDays)
+	d, err := claim(ctx, db, brigadeID, a.tgid, a.lang, now, cfg.trialDays, cfg.vipCreditCents)
 	if err != nil {
 		if errors.Is(err, errNotProvisioned) {
 			writeAnswer(w, a.jout, answer{Code: 423, Status: statusClosed, BrigadeID: outID.String(),
@@ -183,7 +189,7 @@ func parseArgs() (args, error) {
 }
 
 func readConfigs() (config, error) {
-	cfg := config{dbURL: os.Getenv("DB_URL"), trialDays: defaultTrialDays}
+	cfg := config{dbURL: os.Getenv("DB_URL"), trialDays: defaultTrialDays, vipCreditCents: defaultVIPCreditCents}
 	if cfg.dbURL == "" {
 		cfg.dbURL = defaultDatabaseURL
 	}
@@ -207,6 +213,15 @@ func readConfigs() (config, error) {
 	}
 
 	cfg.closed = strings.TrimSpace(os.Getenv("PRO_TRIALS_CLOSED")) == "true"
+
+	if v := strings.TrimSpace(os.Getenv("PRO_VIP_CREDIT_CENTS")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return cfg, fmt.Errorf("PRO_VIP_CREDIT_CENTS %q: %w", v, errInvalidArgs)
+		}
+
+		cfg.vipCreditCents = n
+	}
 
 	return cfg, nil
 }
